@@ -3,6 +3,7 @@
 #include "AudioDevices.h"
 #include "Common.h"
 #include "Feedback.h"
+#include "NaturalVoice.h"
 #include "Overlay.h"
 #include "Settings.h"
 #include "Tray.h"
@@ -42,6 +43,10 @@ public:
     const std::wstring& HotkeyError() const { return m_hotkeyError; }
     // Plays what a switch will sound like with this sound setting.
     void PreviewSound(SoundMode mode);
+    // Deletes the natural voice's downloaded files, while it's turned off.
+    bool RemoveNaturalVoice();
+    // The natural voice's progress and problems, for Settings.
+    const NaturalVoice& GetNaturalVoice() const { return m_naturalVoice; }
     // Checks and applies new settings. On failure nothing changes and
     // `error` says what to fix.
     bool ApplySettings(const Settings& settings, std::wstring& error);
@@ -56,8 +61,8 @@ private:
 
     struct Result {
         Outcome outcome = Outcome::Warning;
-        std::wstring message;  // shown in the overlay
-        std::wstring spoken;   // said aloud when the sound setting is "speech"
+        std::wstring message;              // shown in the overlay
+        std::vector<std::wstring> spoken;  // said aloud when the sound setting is "speech", in parts
     };
 
     // A device name the user can say. A headset whose playback and
@@ -102,6 +107,14 @@ private:
     std::wstring ListeningText() const;
     std::wstring HintText() const;
 
+    // The natural voice (spoken feedback)
+    std::wstring NaturalVoiceFolder() const;
+    void UpdateNaturalVoice(bool preview);  // on or off to match the settings
+    void PrepareNaturalVoice();             // renders clips for names it may say
+    void PreviewNaturalVoiceIfReady();
+    std::wstring PreviewPhrase() const;  // what PreviewSound says
+    void OnNaturalVoiceMessage(WPARAM wp, LPARAM lp);
+
     // Voice
     bool EnsureVoice(bool notifyOnError);  // loads the speech engine on demand
     void ScheduleIdle();
@@ -141,6 +154,9 @@ private:
     D2D1_COLOR_F m_trayInk = {};
     int m_trayRetries = 0;
     Feedback m_feedback;
+    NaturalVoice m_naturalVoice;
+    NaturalVoice::State m_naturalVoiceState = NaturalVoice::State::Off;
+    bool m_previewNaturalVoice = false;  // say the device name once the voice is ready
 
     Voice m_voice;
     std::wstring m_voiceError;

@@ -5,6 +5,7 @@
 #include "App.h"
 #include "DeviceCycle.h"
 #include "Hotkey.h"
+#include "KittenVoice.h"
 #include "Util.h"
 #include "Version.h"
 #include "resource.h"
@@ -25,6 +26,7 @@ constexpr wchar_t kTitle[] = L"AudioSwitch Settings";
 constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN;
 constexpr UINT kMsgEndEdit = WM_APP + 1;
 constexpr UINT kMsgA11yActivate = WM_APP + 2;  // run what a screen reader asked for (see A11yQueueActivate)
+constexpr UINT kMsgChooseVoice = WM_APP + 3;   // open the voice menu, from the message loop
 constexpr UINT_PTR kEditSubclassId = 1;
 
 // Layout, in DIPs.
@@ -118,12 +120,26 @@ constexpr const wchar_t* kShortcutTitles[] = {L"Show panel and listen", L"Switch
 constexpr wchar_t kHoldDescription[] = L"Hold to talk, or tap to listen for 5 seconds";
 constexpr wchar_t kRecordingHint[] = L"Press the keys you want. Backspace removes it, Esc cancels.";
 constexpr const wchar_t* kWordTitles[] = {L"Words for playback", L"Words for microphone"};
-constexpr const wchar_t* kToggleTitles[] = {L"Voice commands", L"Switch calls too", L"Start with Windows"};
+constexpr const wchar_t* kToggleTitles[] = {L"Voice commands", L"Switch calls too", L"Start with Windows",
+                                            L"Natural voice"};
+// Natural voice's description is its status (NaturalVoice::Status).
 constexpr const wchar_t* kToggleDescriptions[] = {L"Works offline, with Windows speech recognition",
-                                                  L"Also change the device apps use for calls", L""};
+                                                  L"Also change the device apps use for calls", L"", L""};
 constexpr const wchar_t* kSegmentTitles[] = {L"Sound", L"Panel"};
 constexpr const wchar_t* kSegmentOptions[2][3] = {{L"Chime", L"Say name", L"None"}, {L"Bottom", L"Top", L"Off"}};
 constexpr wchar_t kLinkText[] = L"Windows sound settings";
+constexpr wchar_t kVoiceTitle[] = L"Speaking voice";  // not just "Voice": that's the voice commands' section
+// Link targets: b is unused.
+constexpr int kLinkSoundSettings = 0;
+constexpr int kLinkRemoveVoice = 1;
+
+std::wstring RemoveVoiceText(uint64_t bytes, bool failed) {
+    const std::wstring size =
+        bytes < 1000000 ? std::wstring(L"under 1 MB")
+                        : util::Printf(L"%llu MB", static_cast<unsigned long long>((bytes + 500000) / 1000000));
+    return (failed ? L"Couldn't delete all of the natural voice's files. Try again (" : L"Delete the natural voice's files (") +
+           size + L")";
+}
 
 }  // namespace
 
@@ -163,9 +179,13 @@ bool SettingsWindow::Open(bool welcome) {
     m_glyphSmall =
         gfx::CreateTextFormat(gfx::IconFont(), 12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
     m_wrap = gfx::CreateTextFormat(ui, 13.0f);
-    if (!m_body || !m_bodyStrong || !m_caption || !m_keycap || !m_center || !m_glyph || !m_glyphSmall || !m_wrap)
+    m_captionWrap = gfx::CreateTextFormat(ui, 12.0f);
+    if (!m_body || !m_bodyStrong || !m_caption || !m_keycap || !m_center || !m_glyph || !m_glyphSmall || !m_wrap ||
+        !m_captionWrap)
         return false;
     m_wrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    m_captionWrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    m_captionWrap->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     m_wrap->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     const DWRITE_TRIMMING noTrimming = {DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0};
     m_wrap->SetTrimming(&noTrimming, nullptr);
@@ -312,6 +332,10 @@ void SettingsWindow::FlipToggle(int which) {
         case kToggleCalls:
             Apply([](Settings& s) { s.switchCommunications = !s.switchCommunications; }, nullptr);
             break;
+        case kToggleNatural:
+            // Turning it on downloads it the first time; App says a name once it is ready.
+            Apply([](Settings& s) { s.naturalVoice = !s.naturalVoice; }, nullptr);
+            break;
         case kToggleStartup: {
             const bool want = !m_startupEnabled;
             if (startup::SetEnabled(want)) {
@@ -382,8 +406,25 @@ void SettingsWindow::Activate(const Target& target, bool fromKeyboard) {
             if (option >= 0) SelectSegment(target.a, option);  // again on the chosen sound: hear it again
             break;
         }
+        case Kind::Choice:
+            m_focus = target;
+            PostMessageW(m_hwnd, kMsgChooseVoice, 0, 0);
+            break;
         case Kind::Link:
             m_focus = target;
+            if (target.a == kLinkRemoveVoice) {
+                m_removeFailed = !m_app.RemoveNaturalVoice();
+                if (!m_removeFailed) {
+                    // The link is gone: focus what it was about.
+                    const bool speech = m_app.GetSettings().sound == SoundMode::Speech;
+                    m_focus = speech ? Target{Kind::Toggle, kToggleNatural, 0} : Target{Kind::Segment, kSegmentSound, 0};
+                }
+                EnsureLayout();
+                if (const Hit* hit = FindHit(m_focus)) EnsureVisible(hit->rect);
+                UpdateHot();
+                Invalidate();
+                break;
+            }
             ShellExecuteW(m_hwnd, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case Kind::WelcomeClose:
@@ -736,31 +777,68 @@ void SettingsWindow::Build(ID2D1RenderTarget* rt) {
     // General
     y = Header(rt, L"General", left, y);
     {
-        const std::vector<float> heights = {kRowH, kRowH, kRowTallH, kRowH};
+        // "Natural voice" only matters when names are said, and its voice
+        // only when it's on.
+        const bool speech = s.sound == SoundMode::Speech;
+        const bool naturalOn = speech && s.naturalVoice;
+        std::vector<float> heights = {kRowH, kRowH, kRowTallH, kRowH};
+        if (speech) heights.insert(heights.begin() + 1, kRowTallH);
+        if (naturalOn) heights.insert(heights.begin() + 2, kRowH);
         float h = 0;
         for (float v : heights) h += v;
         Card(rt, D2D1::RectF(left, y, right, y + h), heights);
+        size_t next = 0;
 
-        D2D1_RECT_F row = D2D1::RectF(left, y, right, y + heights[0]);
+        D2D1_RECT_F row = D2D1::RectF(left, y, right, y + heights[next++]);
         SegmentControl(rt, kSegmentSound, SoundIndex(s.sound), right - kInset, (row.top + row.bottom) / 2);
         RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), kSegmentTitles[kSegmentSound], L"",
                  m_c.text2, true);
 
-        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[1]);
+        const NaturalVoice& natural = m_app.GetNaturalVoice();
+        if (speech) {
+            row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[next++]);
+            ToggleControl(rt, kToggleNatural, s.naturalVoice, right - kInset, (row.top + row.bottom) / 2);
+            const float controlLeft = m_hits.back().rect.left;
+            RowLabel(rt, D2D1::RectF(row.left, row.top, controlLeft - 12, row.bottom), kToggleTitles[kToggleNatural],
+                     natural.Status(), natural.StatusIsError() ? m_c.error : m_c.text2, true);
+            if (rt && naturalOn && natural.GetState() == NaturalVoice::State::Downloading) {
+                // How far the download is, under its status line.
+                // Like Windows' progress bar: a thin rail, a thicker bar.
+                const float railRight = std::min(controlLeft - 24, row.left + 300);
+                const D2D1_RECT_F rail = D2D1::RectF(row.left + kInset, row.bottom - 7.5f, railRight, row.bottom - 6.5f);
+                Fill(rt, rail, 0.5f, m_c.highContrast ? m_c.divider : m_c.controlStrong);
+                const float done = rail.left + (rail.right - rail.left) * static_cast<float>(natural.Progress());
+                if (done > rail.left) Fill(rt, D2D1::RectF(rail.left, row.bottom - 8.5f, done, row.bottom - 5.5f), 1.5f, m_c.accent);
+            }
+        }
+        if (naturalOn) {
+            row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[next++]);
+            ChoiceControl(rt, right - kInset, (row.top + row.bottom) / 2);
+            RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom), kVoiceTitle, L"",
+                     m_c.text2, true);
+        }
+
+        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[next++]);
         SegmentControl(rt, kSegmentPanel, PanelIndex(s.overlay), right - kInset, (row.top + row.bottom) / 2);
         RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), kSegmentTitles[kSegmentPanel], L"",
                  m_c.text2, true);
 
-        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[2]);
+        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[next++]);
         ToggleControl(rt, kToggleCalls, s.switchCommunications, right - kInset, (row.top + row.bottom) / 2);
         RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom),
                  kToggleTitles[kToggleCalls], kToggleDescriptions[kToggleCalls], m_c.text2, true);
 
-        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[3]);
+        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[next++]);
         ToggleControl(rt, kToggleStartup, m_startupEnabled, right - kInset, (row.top + row.bottom) / 2);
         RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom),
                  kToggleTitles[kToggleStartup], kToggleDescriptions[kToggleStartup], m_c.text2, true);
         y += h;
+        if (naturalOn && !natural.Advice().empty()) y = Caption(rt, natural.Advice(), m_c.error, left, right, y);
+        // Its files stay when it's turned off; here is how to get the space back.
+        if (naturalOn || natural.FilesSize() == 0) m_removeFailed = false;
+        if (!naturalOn && natural.FilesSize() > 0)
+            y = LinkCaption(rt, RemoveVoiceText(natural.FilesSize(), m_removeFailed), {Kind::Link, kLinkRemoveVoice, 0},
+                            left, y);
         if (!m_startupError.empty()) y = Caption(rt, m_startupError, m_c.error, left, right, y);
     }
 
@@ -772,7 +850,7 @@ void SettingsWindow::Build(ID2D1RenderTarget* rt) {
     const std::wstring link = kLinkText;
     const float linkW = TextWidth(m_caption.Get(), link);
     const D2D1_RECT_F linkRect = D2D1::RectF(right - linkW - 2, y, right - 2, y + 20);
-    const Target linkTarget{Kind::Link, 0, 0};
+    const Target linkTarget{Kind::Link, kLinkSoundSettings, 0};
     AddHit(linkTarget, linkRect, true);
     Text(rt, link, m_caption.Get(), linkRect, m_c.accentText);
     if (rt && m_hot == linkTarget) Fill(rt, D2D1::RectF(linkRect.left, y + 16, linkRect.right, y + 17), 0, m_c.accentText);
@@ -907,10 +985,19 @@ float SettingsWindow::Header(ID2D1RenderTarget* rt, const wchar_t* text, float l
 
 float SettingsWindow::Caption(ID2D1RenderTarget* rt, const std::wstring& text, D2D1_COLOR_F color, float left,
                               float right, float y) {
-    const D2D1_RECT_F rect = D2D1::RectF(left + 2, y + 6, right, y + 24);
+    // As many lines as it needs: advice is often longer than the window is wide.
+    float textH = 18.0f;
+    ComPtr<IDWriteTextLayout> layout;
+    if (SUCCEEDED(gfx::DWrite()->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), m_captionWrap.Get(),
+                                                  right - left - 2, 400.0f, &layout))) {
+        DWRITE_TEXT_METRICS m = {};
+        layout->GetMetrics(&m);
+        textH = std::max(textH, std::ceil(m.height));
+    }
+    const D2D1_RECT_F rect = D2D1::RectF(left + 2, y + 6, right, y + 6 + textH);
     AddText(Kind::Note, text, rect);
-    Text(rt, text, m_caption.Get(), rect, color);
-    return y + 26;
+    Text(rt, text, m_captionWrap.Get(), rect, color);
+    return y + 8 + textH;
 }
 
 void SettingsWindow::Card(ID2D1RenderTarget* rt, D2D1_RECT_F rect, const std::vector<float>& rowHeights) {
@@ -997,6 +1084,81 @@ void SettingsWindow::HotkeyControl(ID2D1RenderTarget* rt, int which, float right
         }
     }
     FocusRing(rt, target, box, kRadius);
+}
+
+void SettingsWindow::ChoiceControl(ID2D1RenderTarget* rt, float right, float cy) {
+    const std::wstring label = voice::VoiceLabel(m_app.GetSettings().naturalVoiceName);
+    const float w = std::max(TextWidth(m_body.Get(), label) + 12 + 32, 120.0f);
+    const D2D1_RECT_F box = D2D1::RectF(right - w, cy - 16, right, cy + 16);
+    const Target target{Kind::Choice, 0, 0};
+    AddHit(target, box, true);
+    if (!rt) return;
+    const bool hot = m_hot == target;
+    Fill(rt, box, kRadius, m_pressed == target ? m_c.controlPressed : hot ? m_c.controlHover : m_c.control);
+    Stroke(rt, box, kRadius, hot && m_c.highContrast ? m_c.accent : m_c.controlStroke);
+    Text(rt, label, m_body.Get(), D2D1::RectF(box.left + 12, cy - 10, box.right - 32, cy + 10), m_c.text);
+    Text(rt, L"\xE70D", m_glyphSmall.Get(), D2D1::RectF(box.right - 32, cy - 16, box.right - 4, cy + 16), m_c.text2);
+    FocusRing(rt, target, box, kRadius);
+}
+
+float SettingsWindow::LinkCaption(ID2D1RenderTarget* rt, const std::wstring& text, const Target& target, float left,
+                                  float y) {
+    const float w = TextWidth(m_caption.Get(), text);
+    const D2D1_RECT_F rect = D2D1::RectF(left + 2, y + 6, left + 2 + w, y + 26);
+    AddHit(target, rect, true);
+    Text(rt, text, m_caption.Get(), rect, m_c.accentText);
+    if (rt && m_hot == target) Fill(rt, D2D1::RectF(rect.left, rect.top + 16, rect.right, rect.top + 17), 0, m_c.accentText);
+    FocusRing(rt, target, rect, 2.0f);
+    return y + 28;
+}
+
+void SettingsWindow::ChooseVoice() {
+    if (m_choosingVoice || !m_hwnd) return;  // a second Space or Invoke while it's open
+    EnsureLayout();
+    const Hit* hit = FindHit({Kind::Choice, 0, 0});
+    if (!hit) return;
+    // A screen reader or Voice Access can open it while the window is in the
+    // background or the button scrolled away: bring both into view first.
+    if (GetForegroundWindow() != m_hwnd) SetForegroundWindow(m_hwnd);
+    EnsureVisible(hit->rect);
+    EnsureLayout();
+    hit = FindHit({Kind::Choice, 0, 0});
+    if (!hit) return;
+    const std::wstring current = m_app.GetSettings().naturalVoiceName;
+    const auto voices = voice::Voices();
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    for (size_t i = 0; i < voices.size(); ++i)
+        AppendMenuW(menu, MF_STRING | (current == voices[i].id ? MF_CHECKED : MF_UNCHECKED), static_cast<UINT>(i + 1),
+                    voices[i].label);
+    // Under the button, in screen coordinates.
+    const float scale = Scale();
+    const bool rightAligned = GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0;
+    POINT at = {std::lround((rightAligned ? hit->rect.right : hit->rect.left) * scale),
+                std::lround((hit->rect.bottom - m_scroll + 2) * scale)};
+    ClientToScreen(m_hwnd, &at);
+    // If it has to open upward, it goes above the button, not over it.
+    POINT topLeft = {std::lround(hit->rect.left * scale), std::lround((hit->rect.top - m_scroll) * scale)};
+    POINT bottomRight = {std::lround(hit->rect.right * scale), std::lround((hit->rect.bottom - m_scroll) * scale)};
+    ClientToScreen(m_hwnd, &topLeft);
+    ClientToScreen(m_hwnd, &bottomRight);
+    TPMPARAMS params = {sizeof(params), {topLeft.x, topLeft.y, bottomRight.x, bottomRight.y}};
+    const std::shared_ptr<SettingsWindow*> link = m_a11yLink;
+    m_choosingVoice = true;
+    const UINT chosen = static_cast<UINT>(TrackPopupMenuEx(
+        menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_TOPALIGN | TPM_VERTICAL | (rightAligned ? TPM_RIGHTALIGN : TPM_LEFTALIGN),
+        at.x, at.y, m_hwnd, &params));
+    DestroyMenu(menu);
+    if (*link != this || !m_hwnd) return;  // closed meanwhile
+    m_choosingVoice = false;
+    PostMessageW(m_hwnd, WM_NULL, 0, 0);  // as Windows asks after a menu
+    if (chosen == 0 || chosen > voices.size()) return;  // no choice
+    const std::wstring id = voices[chosen - 1].id;
+    if (id == m_app.GetSettings().naturalVoiceName) {
+        m_app.PreviewSound(SoundMode::Speech);  // the same voice again: hear it again
+        return;
+    }
+    Apply([&](Settings& s) { s.naturalVoiceName = id; }, nullptr);  // App says the name in it once it's ready
 }
 
 void SettingsWindow::ToggleControl(ID2D1RenderTarget* rt, int which, bool on, float right, float cy) {
@@ -1379,6 +1541,9 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLOSE:
             DestroyWindow(m_hwnd);
             return 0;
+        case kMsgChooseVoice:
+            ChooseVoice();  // touches nothing after it: the window may be gone
+            return 0;
         case kMsgA11yActivate: {
             const std::vector<A11yRequest> queue = std::exchange(m_a11yQueue, {});
             const std::shared_ptr<SettingsWindow*> link = m_a11yLink;
@@ -1577,14 +1742,20 @@ SettingsWindow::A11yInfo SettingsWindow::Describe(const Target& t) {
             break;
         }
         case Kind::Toggle: {
-            if (t.a < 0 || t.a > 2) break;
-            const bool on = t.a == kToggleVoice ? s.voiceEnabled
-                            : t.a == kToggleCalls ? s.switchCommunications
-                                                  : m_startupEnabled;
+            if (t.a < 0 || t.a > kToggleNatural) break;
+            const bool on = t.a == kToggleVoice     ? s.voiceEnabled
+                            : t.a == kToggleCalls   ? s.switchCommunications
+                            : t.a == kToggleNatural ? s.naturalVoice
+                                                    : m_startupEnabled;
             info.controlType = UIA_ButtonControlTypeId;
             info.localizedType = L"toggle switch";
             info.name = kToggleTitles[t.a];
             info.help = kToggleDescriptions[t.a];
+            if (t.a == kToggleNatural) {
+                const NaturalVoice& natural = m_app.GetNaturalVoice();
+                info.help = natural.Status();
+                if (s.naturalVoice && !natural.Advice().empty()) info.help += L". " + natural.Advice();
+            }
             if (t.a == kToggleVoice && s.voiceEnabled && !m_app.VoiceError().empty()) info.help = m_app.VoiceError();
             if (t.a == kToggleStartup && !m_startupError.empty()) info.help = m_startupError;
             info.toggle = on ? 1 : 0;
@@ -1621,7 +1792,20 @@ SettingsWindow::A11yInfo SettingsWindow::Describe(const Target& t) {
         case Kind::Link:
             info.controlType = UIA_HyperlinkControlTypeId;
             info.name = kLinkText;
+            if (t.a == kLinkRemoveVoice) {
+                info.name = RemoveVoiceText(m_app.GetNaturalVoice().FilesSize(), m_removeFailed);
+                info.help = L"Turning Natural voice on again downloads them again.";
+            }
             info.invoke = true;
+            info.focusable = true;
+            break;
+        case Kind::Choice:
+            info.controlType = UIA_ButtonControlTypeId;
+            info.value = voice::VoiceLabel(s.naturalVoiceName);
+            info.name = std::wstring(kVoiceTitle) + L": " + info.value;
+            info.help = L"Which voice says the names. Press Space to choose another.";
+            info.invoke = true;
+            info.hasValue = true;
             info.focusable = true;
             break;
         case Kind::WelcomeClose:
@@ -1687,6 +1871,7 @@ void SettingsWindow::A11yActivate(const Target& target) {
         case Kind::Toggle:
         case Kind::Link:
         case Kind::WelcomeClose:
+        case Kind::Choice:
             Activate(target, false);
             break;
         case Kind::Segment:
@@ -1744,6 +1929,8 @@ void SettingsWindow::NoticeTexts(std::wstring (&out)[kNoticeCount]) const {
     out[1] = !m_shortcutError.empty() ? m_shortcutError : m_app.HotkeyError();
     out[2] = m_startupError;
     if (m_app.GetSettings().voiceEnabled) out[3] = m_app.VoiceError();
+    const Settings& s = m_app.GetSettings();
+    if (s.sound == SoundMode::Speech && s.naturalVoice) out[4] = m_app.GetNaturalVoice().Advice();
 }
 
 SettingsWindow::A11yItem SettingsWindow::CaptureA11yItem(const Target& target, const std::wstring& key) {

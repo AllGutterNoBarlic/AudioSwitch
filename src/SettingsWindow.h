@@ -34,7 +34,7 @@ private:
 
     // Something that can be hovered, clicked or focused, or text a screen
     // reader reads (Heading, Note).
-    enum class Kind { None, Device, Rename, Hotkey, Toggle, Field, Segment, Link, WelcomeClose, Heading, Note };
+    enum class Kind { None, Device, Rename, Hotkey, Toggle, Field, Segment, Link, WelcomeClose, Heading, Note, Choice };
     struct Target {
         Kind kind = Kind::None;
         int a = 0;  // which control (device list: 0 playback, 1 microphone); text: its number
@@ -82,8 +82,8 @@ private:
         int toggle = -1;
     };
     // Hints and errors, each read out when it appears: recording hint,
-    // shortcut error, Start with Windows error, voice error.
-    static constexpr int kNoticeCount = 4;
+    // shortcut error, Start with Windows error, voice error, natural voice problem.
+    static constexpr int kNoticeCount = 5;
     struct A11yState {
         A11yItem focus;
         A11yItem subject;  // what a screen reader acted on
@@ -105,7 +105,7 @@ private:
         D2D1_COLOR_F selection, selectionText;  // the chosen option of a segmented control
         D2D1_COLOR_F error, focus, field;
     };
-    enum Toggle { kToggleVoice, kToggleCalls, kToggleStartup };
+    enum Toggle { kToggleVoice, kToggleCalls, kToggleStartup, kToggleNatural };
     enum Segment { kSegmentSound, kSegmentPanel };
     enum EndEdit { kEndCancel, kEndCommit, kEndCommitNext, kEndCommitPrev };
 
@@ -118,6 +118,7 @@ private:
     bool Apply(const std::function<void(Settings&)>& change, std::wstring* errorSlot);
     void ToggleDevice(int flow, int index);
     void FlipToggle(int which);
+    void ChooseVoice();  // the voice menu; may run a message loop that closes this window
     void SelectSegment(int which, int option);
     void SetHotkey(int which, const Hotkey& key);
     void Activate(const Target& target, bool fromKeyboard);
@@ -174,6 +175,8 @@ private:
                   D2D1_COLOR_F descriptionColor, bool enabled);
     void HotkeyControl(ID2D1RenderTarget* rt, int which, float right, float cy);
     void ToggleControl(ID2D1RenderTarget* rt, int which, bool on, float right, float cy);
+    void ChoiceControl(ID2D1RenderTarget* rt, float right, float cy);
+    float LinkCaption(ID2D1RenderTarget* rt, const std::wstring& text, const Target& target, float left, float y);
     void FieldControl(ID2D1RenderTarget* rt, int which, const std::wstring& text, bool enabled, float right,
                       float cy);
     void SegmentControl(ID2D1RenderTarget* rt, int which, int selected, float right, float cy);
@@ -216,6 +219,8 @@ private:
     HWND m_hwnd = nullptr;
     HICON m_iconSmall = nullptr;
     bool m_welcome = false;
+    bool m_choosingVoice = false;  // the voice menu is open
+    bool m_removeFailed = false;   // some of the natural voice's files couldn't be deleted
     bool m_closing = false;
 
     UINT m_dpi = 96;
@@ -263,5 +268,6 @@ private:
     gfx::Dib m_dib;
     ComPtr<ID2D1DCRenderTarget> m_target;
     ComPtr<ID2D1SolidColorBrush> m_brush;
-    ComPtr<IDWriteTextFormat> m_body, m_bodyStrong, m_caption, m_keycap, m_center, m_glyph, m_glyphSmall, m_wrap;
+    ComPtr<IDWriteTextFormat> m_body, m_bodyStrong, m_caption, m_keycap, m_center, m_glyph, m_glyphSmall, m_wrap,
+        m_captionWrap;
 };

@@ -22,6 +22,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A release's tag and the version in the exe must agree.
+      - name: Check version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path CMakeLists.txt -Pattern 'VERSION (\d+\.\d+\.\d+)').Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} doesn't match CMakeLists.txt version $version" }
+
       - name: Configure
         run: cmake -S . -B build -A ${{ matrix.arch }}
 
@@ -38,7 +46,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build\Release\AudioSwitch.exe dist\
-          Copy-Item README.md, LICENSE dist\
+          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.txt dist\
           Compress-Archive -Path dist\* -DestinationPath AudioSwitch-${{ matrix.arch }}.zip
 
       - uses: actions/upload-artifact@v4
@@ -59,7 +67,12 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Checksums
+        run: cd artifacts && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+
       - uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*.zip
+          files: |
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
           generate_release_notes: true

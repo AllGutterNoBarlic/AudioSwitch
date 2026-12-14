@@ -19,13 +19,14 @@ AudioSwitch is a single small program with nothing to install. It sits in the no
 - **Visual and audible confirmation.** The panel appears on the screen you're working on and follows your Windows light/dark theme and accent color. You get a chime, the device name read aloud, or silence.
 - **Made for two devices.** Pick the two (or more) devices you switch between, and "switch" moves to the next one. If you pick none, it cycles through everything that's connected.
 - **Say a device by name.** Say the name shown in the panel, or a nickname you give a device, to switch straight to it. A headset's name switches its speaker and microphone together.
+- **A natural voice, if you want one.** Instead of the Windows voice, device names can be read by a small AI voice that runs on your PC, with ten voices to choose from. One 49 MB download, then it works offline.
 - **Shortcuts without voice.** Optional keys switch playback or the microphone straight away, with no panel to hold open.
-- **Offline.** Speech is recognized by the engine built into Windows. Nothing is sent anywhere.
+- **Offline.** Speech is recognized by the engine built into Windows. Nothing you say is sent anywhere.
 - **Light.** Native C++ and Win32, no framework, no runtime, no background polling. The speech engine is loaded only when it's needed and released after 30 seconds.
 
 ## Install
 
-1. Download `AudioSwitch-x64.zip` (or `AudioSwitch-ARM64.zip`) from [Releases](../../releases) and unzip `AudioSwitch.exe` wherever you like.
+1. Download `AudioSwitch-x64.zip` (or `AudioSwitch-ARM64.zip`) from [Releases](../../releases) and unzip it wherever you like.
 2. Run it. Settings opens the first time so you can tick the devices you switch between.
 3. Leave **Start with Windows** on if you want it always ready.
 
@@ -69,9 +70,10 @@ Open Settings with the gear in the panel, from the tray menu, or with `AudioSwit
 </p>
 
 - **Playback and Microphone.** Tick the devices to switch between. To give a device a nickname, hover it and click the pencil (or press F2). A nickname is also a voice command.
-- **Shortcuts.** Click a shortcut and press the keys you want. Backspace removes it and Esc cancels. A shortcut needs Ctrl, Alt or Win, except F1 to F24, Pause, Scroll Lock and Insert, which work alone.
+- **Shortcuts.** The panel's shortcut is Win + Shift + A; the playback and microphone shortcuts start unset. Click a shortcut and press the keys you want. Backspace removes it and Esc cancels. A shortcut needs Ctrl, Alt or Win, except F1 to F24, Pause, Scroll Lock and Insert, which work alone.
 - **Voice.** Turn voice commands on or off, and change the words. Separate words with commas.
 - **Sound.** A chime, the device name read aloud, or nothing. You hear your choice as you pick it.
+- **Natural voice.** With Say name, reads names in an AI voice instead of the Windows voice, and **Speaking voice** picks which one. See [Natural voice](#natural-voice).
 - **Panel.** At the bottom or the top of the screen, or off.
 - **Switch calls too.** Also moves the device apps use for calls, so Teams, Discord and the like follow you. On by default.
 
@@ -96,7 +98,7 @@ A second `AudioSwitch.exe` passes the command to the one that's already running,
 | `--show` | Show the panel with the current devices |
 | `--settings` | Open Settings |
 | `--exit` | Close the running AudioSwitch |
-| `--log` | Write a log to `%TEMP%\AudioSwitch.log` |
+| `--log` | Write a log to `%TEMP%\AudioSwitch.log` (when starting AudioSwitch, not while it's running) |
 
 ## Speech recognition
 
@@ -106,15 +108,28 @@ Microsoft has removed the Windows Speech Recognition app from recent versions of
 
 If recognition is unreliable, use words that sound different from each other, and keep the microphone you're switching away from connected until you've finished speaking.
 
+## Natural voice
+
+The Windows voice reads device names clearly, but it sounds robotic. Turn on **Natural voice** in Settings (it appears when Sound is set to Say name) to hear them in a natural voice instead, from [Kitten TTS 2 nano](https://huggingface.co/KittenML/kitten-tts-2-nano), an AI text-to-speech model small enough to run on any PC. **Speaking voice** chooses from its ten voices (Danny, Edith, Eleanor, Grace, Iris, Martha, Max, Otis, Serena and Vincent; Martha unless you pick another), and you hear the one you pick.
+
+- **One download, then offline.** Turning it on downloads 49 MB from Hugging Face, PyPI and GitHub (114 MB on ARM64, where ONNX Runtime comes in a larger package). Each file is checked against a SHA-256 hash built into AudioSwitch. A dropped connection is tried again three times, over about a minute. After that nothing is downloaded or sent.
+- **No cost while idle.** Names are spoken from clips made ahead of time: when you turn it on or pick a voice, when a device appears and when you rename one. Making them takes a second or two, in a separate low-priority process that then exits, so AudioSwitch itself never loads the model. A clip takes about 50 KB a second.
+- **Sounds even.** Every clip is made equally loud, about as loud as the Windows voice. A message of several parts, such as "Couldn't switch to Speakers" or a headset's speaker and microphone switched together, is joined from clips the first time; after that it has a clip of its own, so it flows as one sentence.
+- **Needs the Visual C++ runtime.** ONNX Runtime, which runs the model, needs the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). Most PCs have it; if yours doesn't, Settings says so.
+- **English.** The voices read English. Names in other languages or with unusual spellings are guessed at; a nickname spelled the way it sounds fixes them.
+- **Removing it.** Turn it off, and Settings offers to delete its files. They are in `%LOCALAPPDATA%\AudioSwitch\Voice`, or the `Voice` folder next to a portable `AudioSwitch.exe`.
+
+If something goes wrong, such as a failed download, the setting says what happened, and the Windows voice speaks until it's fixed.
+
 ## Privacy
 
 - The microphone is open only while the panel is listening. The Windows microphone indicator in the taskbar shows only for that time.
 - Audio is processed on your PC by Windows and is never recorded or sent anywhere.
-- AudioSwitch makes no network connections.
+- AudioSwitch makes no network connections, except to download the natural voice when you turn it on (and again only if its files are deleted or damaged).
 
 ## Building
 
-You need Visual Studio 2022 (or the Build Tools) with the **Desktop development with C++** workload, and CMake 3.21 or later.
+You need Visual Studio 2022 (or the Build Tools) with the **Desktop development with C++** workload, and CMake 3.21 or later. For ARM64, also add the MSVC ARM64 build tools in the Visual Studio Installer.
 
 ```powershell
 cmake -S . -B build -A x64
@@ -142,10 +157,13 @@ The pictures in this README come from a demo build with made-up devices; see [do
 | The Settings window (drawn with Direct2D in the Windows 11 style) | `src/SettingsWindow.cpp` |
 | What screen readers see of it (UI Automation) | `src/SettingsAccessibility.cpp` |
 | Chimes (synthesized in memory) and spoken names | `src/Feedback.cpp` |
+| Natural voice: download, clips and playback | `src/NaturalVoice.cpp` |
+| Natural voice: text to phonemes (a port of misaki's English rules, with a tiny model for unknown words) | `src/Pronounce.cpp`, `src/TinyBart.cpp` |
+| Natural voice: speech (ONNX Runtime, in `AudioSwitch.exe --voice-render`) | `src/KittenVoice.cpp` |
 | Settings file and Start with Windows | `src/Settings.cpp` |
 
 `IPolicyConfig` is not a documented API, but it has been stable since Windows 7 and is what most audio switchers use.
 
 ## License
 
-[MIT](LICENSE)
+AudioSwitch is [MIT](LICENSE) licensed. Its pronunciation code is ported from misaki and Kitten TTS (Apache-2.0); see [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The natural voice, downloaded only if you turn it on, is made of [Kitten TTS](https://github.com/KittenML/KittenTTS) (Apache-2.0), dictionaries from [misaki](https://github.com/hexgrad/misaki) (Apache-2.0) and [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT, whose headers are in `third_party/onnxruntime`).

@@ -27,13 +27,22 @@ add_library(audioswitch_core STATIC
     src/DeviceCycle.cpp
     src/Feedback.cpp
     src/Hotkey.cpp
+    src/KittenVoice.cpp
+    src/MiniJson.cpp
+    src/NaturalVoice.cpp
+    src/Pronounce.cpp
     src/Settings.cpp
+    src/TinyBart.cpp
     src/Util.cpp
     src/Voice.cpp)
 
 target_include_directories(audioswitch_core PUBLIC
     src
     ${CMAKE_CURRENT_BINARY_DIR}/generated)
+
+# ONNX Runtime's C API header, for the natural voice. The runtime itself is
+# downloaded when someone turns the voice on, never linked.
+target_include_directories(audioswitch_core PRIVATE third_party/onnxruntime)
 
 target_compile_definitions(audioswitch_core PUBLIC
     UNICODE _UNICODE
@@ -60,7 +69,12 @@ target_compile_options(audioswitch_core PUBLIC
     $<$<CONFIG:Release,MinSizeRel>:/GL /Gy /Gw>)
 
 target_link_libraries(audioswitch_core PUBLIC
-    ole32 oleaut32 uuid user32 gdi32 shell32 advapi32 winmm sapi)
+    ole32 oleaut32 uuid user32 gdi32 shell32 advapi32 winmm sapi winhttp bcrypt)
+
+# The natural voice's text front end and downloader run rarely and briefly:
+# build them for size, which keeps the exe small.
+set_source_files_properties(src/KittenVoice.cpp src/MiniJson.cpp src/NaturalVoice.cpp src/Pronounce.cpp
+    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release,MinSizeRel>:/O1>")
 
 target_link_options(audioswitch_core INTERFACE
     $<$<CONFIG:Release,MinSizeRel>:/LTCG /OPT:REF /OPT:ICF>)
@@ -85,8 +99,10 @@ target_include_directories(AudioSwitch PRIVATE assets)
 target_link_libraries(AudioSwitch PRIVATE
     audioswitch_core comctl32 d2d1 dwmapi dwrite shcore uxtheme uiautomationcore delayimp)
 
-# Screen reader support loads only when a screen reader asks for it.
-target_link_options(AudioSwitch PRIVATE /DELAYLOAD:UIAutomationCore.dll)
+# Screen reader support loads only when a screen reader asks for it, and the
+# download code only when the natural voice is downloaded.
+target_link_options(AudioSwitch PRIVATE
+    /DELAYLOAD:UIAutomationCore.dll /DELAYLOAD:winhttp.dll /DELAYLOAD:bcrypt.dll)
 
 # ---------------------------------------------------------------------------
 # Tests (console app: `ctest -C Release` or run AudioSwitchTests.exe)
