@@ -1,5 +1,7 @@
 #include "SettingsWindow.h"
 
+#include "SettingsAccessibility.h"
+
 #include "App.h"
 #include "DeviceCycle.h"
 #include "Hotkey.h"
@@ -22,6 +24,7 @@ constexpr wchar_t kClassName[] = L"AudioSwitch.Settings";
 constexpr wchar_t kTitle[] = L"AudioSwitch Settings";
 constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN;
 constexpr UINT kMsgEndEdit = WM_APP + 1;
+constexpr UINT kMsgA11yActivate = WM_APP + 2;  // run what a screen reader asked for (see A11yQueueActivate)
 constexpr UINT_PTR kEditSubclassId = 1;
 
 // Layout, in DIPs.
@@ -109,6 +112,19 @@ int PanelIndex(OverlayMode mode) {
     return mode == OverlayMode::Top ? 1 : mode == OverlayMode::Off ? 2 : 0;
 }
 
+// Words on screen, shared with what a screen reader says. Indexes follow the
+// Toggle and Segment enums and the shortcut order (hold, playback, microphone).
+constexpr const wchar_t* kShortcutTitles[] = {L"Show panel and listen", L"Switch playback", L"Switch microphone"};
+constexpr wchar_t kHoldDescription[] = L"Hold to talk, or tap to listen for 5 seconds";
+constexpr wchar_t kRecordingHint[] = L"Press the keys you want. Backspace removes it, Esc cancels.";
+constexpr const wchar_t* kWordTitles[] = {L"Words for playback", L"Words for microphone"};
+constexpr const wchar_t* kToggleTitles[] = {L"Voice commands", L"Switch calls too", L"Start with Windows"};
+constexpr const wchar_t* kToggleDescriptions[] = {L"Works offline, with Windows speech recognition",
+                                                  L"Also change the device apps use for calls", L""};
+constexpr const wchar_t* kSegmentTitles[] = {L"Sound", L"Panel"};
+constexpr const wchar_t* kSegmentOptions[2][3] = {{L"Chime", L"Say name", L"None"}, {L"Bottom", L"Top", L"Off"}};
+constexpr wchar_t kLinkText[] = L"Windows sound settings";
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -116,9 +132,10 @@ int PanelIndex(OverlayMode mode) {
 // ---------------------------------------------------------------------------
 
 SettingsWindow::SettingsWindow(App& app, HINSTANCE instance, HWND notifyWnd)
-    : m_app(app), m_instance(instance), m_notifyWnd(notifyWnd) {}
+    : m_app(app), m_instance(instance), m_notifyWnd(notifyWnd), m_a11yLink(std::make_shared<SettingsWindow*>(this)) {}
 
 SettingsWindow::~SettingsWindow() {
+    *m_a11yLink = nullptr;  // screen reader elements still held elsewhere now fail cleanly
     if (m_hwnd) DestroyWindow(m_hwnd);
     if (m_editFont) DeleteObject(m_editFont);
     if (m_editBrush) DeleteObject(m_editBrush);
@@ -347,6 +364,7 @@ void SettingsWindow::Activate(const Target& target, bool fromKeyboard) {
             FlipToggle(target.a);
             break;
         case Kind::Field:
+            if (!m_app.GetSettings().voiceEnabled) break;  // unavailable while voice is off
             m_focus = target;
             BeginEdit(target);
             break;
@@ -354,7 +372,8 @@ void SettingsWindow::Activate(const Target& target, bool fromKeyboard) {
             m_focus = {Kind::Segment, target.a, 0};
             const Settings& s = m_app.GetSettings();
             const int current = target.a == kSegmentSound ? SoundIndex(s.sound) : PanelIndex(s.overlay);
-            SelectSegment(target.a, fromKeyboard ? (current + 1) % 3 : target.b);
+            const int option = fromKeyboard ? (current + 1) % 3 : target.b;
+            if (option >= 0) SelectSegment(target.a, option);  // again on the chosen sound: hear it again
             break;
         }
         case Kind::Link:
@@ -487,6 +506,8 @@ void SettingsWindow::BeginEdit(const Target& target) {
     SendMessageW(m_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
     SendMessageW(m_edit, EM_LIMITTEXT, static_cast<WPARAM>(limit), 0);
     SetWindowSubclass(m_edit, EditProc, kEditSubclassId, reinterpret_cast<DWORD_PTR>(this));
+    SetAccessibleName(m_edit, target.kind == Kind::Field ? std::wstring(kWordTitles[target.a == 0 ? 0 : 1])
+                                                         : L"Name for this device");
 
     Build(nullptr);  // finds where the text goes
     const Target row = target.kind == Kind::Rename ? Target{Kind::Device, target.a, target.b} : target;
@@ -534,33 +555,65 @@ void SettingsWindow::FinishEdit(bool commit) {
     if (GetFocus() == edit && !m_closing) SetFocus(m_hwnd);
     DestroyWindow(edit);
 
-    if (commit && target.kind == Kind::Field) {
-        const auto words = ParseWords(text);
-        Apply(
-            [&](Settings& s) {
-                auto& list = target.a == 0 ? s.outputWords : s.inputWords;
-                if (!words.empty())
-                    list = words;
-                else
-                    list = target.a == 0 ? Settings::DefaultOutputWords() : Settings::DefaultInputWords();
-            },
-            nullptr);
-    } else if (commit && target.kind == Kind::Rename && target.a >= 0 && target.a <= 1 && target.b >= 0 &&
-               target.b < static_cast<int>(m_rows[target.a].size())) {
-        const AudioDevice& d = m_rows[target.a][static_cast<size_t>(target.b)].device;
-        const std::wstring id = d.id;
-        const std::wstring defaultName = m_app.DefaultDeviceName(d, target.a == 0 ? Flow::Output : Flow::Input);
-        const std::wstring nickname = util::Trim(text);
-        Apply(
-            [&](Settings& s) {
-                if (nickname.empty() || nickname == defaultName)
-                    s.nicknames.erase(id);
-                else
-                    s.nicknames[id] = nickname;
-            },
-            nullptr);
-    }
+    if (commit && target.kind == Kind::Field)
+        CommitWords(target.a, text);
+    else if (commit && target.kind == Kind::Rename)
+        CommitNickname(target.a, target.b, text);
     Invalidate();
+}
+
+void SettingsWindow::CommitWords(int which, const std::wstring& text) {
+    const auto words = ParseWords(text);
+    Apply(
+        [&](Settings& s) {
+            auto& list = which == 0 ? s.outputWords : s.inputWords;
+            if (!words.empty())
+                list = words;
+            else
+                list = which == 0 ? Settings::DefaultOutputWords() : Settings::DefaultInputWords();  // cleared
+        },
+        nullptr);
+}
+
+void SettingsWindow::CommitNickname(int flow, int index, const std::wstring& text) {
+    if (flow < 0 || flow > 1 || index < 0 || index >= static_cast<int>(m_rows[flow].size())) return;
+    const AudioDevice& d = m_rows[flow][static_cast<size_t>(index)].device;
+    const std::wstring id = d.id;
+    const std::wstring defaultName = m_app.DefaultDeviceName(d, flow == 0 ? Flow::Output : Flow::Input);
+    const std::wstring nickname = util::Trim(text);
+    Apply(
+        [&](Settings& s) {
+            if (nickname.empty() || nickname == defaultName)
+                s.nicknames.erase(id);
+            else
+                s.nicknames[id] = nickname;
+        },
+        nullptr);
+}
+
+SettingsWindow::DeviceLabels SettingsWindow::LabelsFor(int flow, int index) const {
+    DeviceLabels out;
+    if (flow < 0 || flow > 1 || index < 0 || index >= static_cast<int>(m_rows[flow].size())) return out;
+    const DeviceRow& row = m_rows[flow][static_cast<size_t>(index)];
+    const Settings& s = m_app.GetSettings();
+    const Flow f = flow == 0 ? Flow::Output : Flow::Input;
+    const std::wstring defaultName = m_app.DefaultDeviceName(row.device, f);
+    auto nick = s.nicknames.find(row.device.id);
+    const bool hasNickname = nick != s.nicknames.end() && !nick->second.empty();
+    out.name = hasNickname ? nick->second : defaultName;
+    if (!row.connected)
+        out.detail = L"Not connected";
+    else if (hasNickname)
+        out.detail = defaultName;
+    else if (defaultName == row.device.name)
+        out.detail = CleanAdapterName(row.device.adapter);
+    else if (defaultName != row.device.fullName)
+        out.detail = row.device.name;  // named by its hardware, so show what Windows calls it
+    if (util::EqualsNoCase(out.detail, out.name)) out.detail.clear();
+    out.connected = row.connected;
+    out.current = row.connected && row.device.id == m_app.DefaultId(f);
+    out.ticked = Has(flow == 0 ? s.outputCycle : s.inputCycle, row.device.id);
+    return out;
 }
 
 LRESULT CALLBACK SettingsWindow::EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
@@ -601,6 +654,7 @@ LRESULT CALLBACK SettingsWindow::EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
 void SettingsWindow::Build(ID2D1RenderTarget* rt) {
     m_hits.clear();
+    m_textCount = 0;
     const Settings& s = m_app.GetSettings();
     const float width = m_clientW / Scale();
     const float left = kPage;
@@ -621,7 +675,6 @@ void SettingsWindow::Build(ID2D1RenderTarget* rt) {
     y = Header(rt, L"Shortcuts", left, y);
     {
         const std::vector<float> heights = {kRowTallH, kRowH, kRowH};
-        const wchar_t* titles[] = {L"Show panel and listen", L"Switch playback", L"Switch microphone"};
         float h = 0;
         for (float v : heights) h += v;
         Card(rt, D2D1::RectF(left, y, right, y + h), heights);
@@ -630,19 +683,17 @@ void SettingsWindow::Build(ID2D1RenderTarget* rt) {
             const D2D1_RECT_F row = D2D1::RectF(left, top, right, top + heights[static_cast<size_t>(i)]);
             const float cy = (row.top + row.bottom) / 2;
             HotkeyControl(rt, i, right - kInset, cy);
-            const Hit& control = m_hits.back();
-            RowLabel(rt, D2D1::RectF(row.left, row.top, control.rect.left - 12, row.bottom), titles[i],
-                     i == 0 ? L"Hold to talk, or tap to listen for 5 seconds" : L"", m_c.text2, true);
+            const float controlLeft = m_hits.back().rect.left;
+            RowLabel(rt, D2D1::RectF(row.left, row.top, controlLeft - 12, row.bottom), kShortcutTitles[i],
+                     i == 0 ? kHoldDescription : L"", m_c.text2, true);
             top = row.bottom;
         }
         y += h;
         // A failed change first, then a shortcut another app has taken.
         const std::wstring& error = !m_shortcutError.empty() ? m_shortcutError : m_app.HotkeyError();
         if (m_recording >= 0)
-            y = Caption(rt,
-                        m_recordHint.empty() ? L"Press the keys you want. Backspace removes it, Esc cancels."
-                                             : m_recordHint,
-                        m_c.text2, left, right, y);
+            y = Caption(rt, m_recordHint.empty() ? std::wstring(kRecordingHint) : m_recordHint, m_c.text2, left,
+                        right, y);
         else if (!error.empty())
             y = Caption(rt, error, m_c.error, left, right, y);
     }
@@ -658,17 +709,16 @@ void SettingsWindow::Build(ID2D1RenderTarget* rt) {
 
         D2D1_RECT_F row = D2D1::RectF(left, y, right, y + heights[0]);
         ToggleControl(rt, kToggleVoice, s.voiceEnabled, right - kInset, (row.top + row.bottom) / 2);
-        RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom), L"Voice commands",
-                 error.empty() ? L"Works offline, with Windows speech recognition" : error,
+        RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom),
+                 kToggleTitles[kToggleVoice], error.empty() ? kToggleDescriptions[kToggleVoice] : error,
                  error.empty() ? m_c.text2 : m_c.error, true);
 
-        const wchar_t* titles[] = {L"Words for playback", L"Words for microphone"};
         for (int i = 0; i < 2; ++i) {
             row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[static_cast<size_t>(i + 1)]);
             FieldControl(rt, i, util::Join(i == 0 ? s.outputWords : s.inputWords, L", "), s.voiceEnabled,
                          right - kInset, (row.top + row.bottom) / 2);
-            RowLabel(rt, D2D1::RectF(row.left, row.top, right - kInset - kFieldW - 12, row.bottom), titles[i], L"",
-                     m_c.text2, s.voiceEnabled);
+            RowLabel(rt, D2D1::RectF(row.left, row.top, right - kInset - kFieldW - 12, row.bottom), kWordTitles[i],
+                     L"", m_c.text2, s.voiceEnabled);
         }
         y += h;
     }
@@ -682,33 +732,34 @@ void SettingsWindow::Build(ID2D1RenderTarget* rt) {
         Card(rt, D2D1::RectF(left, y, right, y + h), heights);
 
         D2D1_RECT_F row = D2D1::RectF(left, y, right, y + heights[0]);
-        SegmentControl(rt, kSegmentSound, {L"Chime", L"Say name", L"None"}, SoundIndex(s.sound), right - kInset,
-                       (row.top + row.bottom) / 2);
-        RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), L"Sound", L"", m_c.text2, true);
+        SegmentControl(rt, kSegmentSound, SoundIndex(s.sound), right - kInset, (row.top + row.bottom) / 2);
+        RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), kSegmentTitles[kSegmentSound], L"",
+                 m_c.text2, true);
 
         row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[1]);
-        SegmentControl(rt, kSegmentPanel, {L"Bottom", L"Top", L"Off"}, PanelIndex(s.overlay), right - kInset,
-                       (row.top + row.bottom) / 2);
-        RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), L"Panel", L"", m_c.text2, true);
+        SegmentControl(rt, kSegmentPanel, PanelIndex(s.overlay), right - kInset, (row.top + row.bottom) / 2);
+        RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), kSegmentTitles[kSegmentPanel], L"",
+                 m_c.text2, true);
 
         row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[2]);
         ToggleControl(rt, kToggleCalls, s.switchCommunications, right - kInset, (row.top + row.bottom) / 2);
-        RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom), L"Switch calls too",
-                 L"Also change the device apps use for calls", m_c.text2, true);
+        RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom),
+                 kToggleTitles[kToggleCalls], kToggleDescriptions[kToggleCalls], m_c.text2, true);
 
         row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[3]);
         ToggleControl(rt, kToggleStartup, m_startupEnabled, right - kInset, (row.top + row.bottom) / 2);
-        RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom), L"Start with Windows",
-                 L"", m_c.text2, true);
+        RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom),
+                 kToggleTitles[kToggleStartup], kToggleDescriptions[kToggleStartup], m_c.text2, true);
         y += h;
         if (!m_startupError.empty()) y = Caption(rt, m_startupError, m_c.error, left, right, y);
     }
 
     // Footer: version, and a way to the Windows sound settings.
     y += 12;
-    Text(rt, L"AudioSwitch " AUDIOSWITCH_VERSION_WSTR, m_caption.Get(), D2D1::RectF(left + 2, y, left + 200, y + 20),
-         m_c.text3);
-    const std::wstring link = L"Windows sound settings";
+    const D2D1_RECT_F versionRect = D2D1::RectF(left + 2, y, left + 200, y + 20);
+    AddText(Kind::Note, L"AudioSwitch " AUDIOSWITCH_VERSION_WSTR, versionRect);
+    Text(rt, L"AudioSwitch " AUDIOSWITCH_VERSION_WSTR, m_caption.Get(), versionRect, m_c.text3);
+    const std::wstring link = kLinkText;
     const float linkW = TextWidth(m_caption.Get(), link);
     const D2D1_RECT_F linkRect = D2D1::RectF(right - linkW - 2, y, right - 2, y + 20);
     const Target linkTarget{Kind::Link, 0, 0};
@@ -719,6 +770,7 @@ void SettingsWindow::Build(ID2D1RenderTarget* rt) {
     y += 20 + 16;
 
     m_contentHeight = y;
+    m_layoutDirty = false;
 }
 
 float SettingsWindow::BuildWelcome(ID2D1RenderTarget* rt, float left, float right, float y) {
@@ -740,6 +792,8 @@ float SettingsWindow::BuildWelcome(ID2D1RenderTarget* rt, float left, float righ
     const float h = 14 + 20 + 2 + textH + 14;
     const D2D1_RECT_F box = D2D1::RectF(left, y, right, y + h);
     const D2D1_RECT_F close = D2D1::RectF(right - 40, y + 8, right - 8, y + 40);
+    AddText(Kind::Heading, L"Welcome to AudioSwitch", D2D1::RectF(textLeft, y + 14, textRight, y + 34));
+    AddText(Kind::Note, message, D2D1::RectF(textLeft, y + 36, textRight, y + 36 + textH));
     AddHit({Kind::WelcomeClose, 0, 0}, close, false);
     if (rt) {
         Fill(rt, box, kCardRadius, m_c.card);
@@ -754,7 +808,7 @@ float SettingsWindow::BuildWelcome(ID2D1RenderTarget* rt, float left, float righ
             rt->DrawTextLayout(D2D1::Point2F(textLeft, y + 36), layout.Get(), m_brush.Get());
         }
         const bool hot = m_hot.kind == Kind::WelcomeClose;
-        if (hot) Fill(rt, close, kRadius, m_c.subtleHover);
+        if (hot) Hover(rt, close, kRadius, false);
         Text(rt, L"\xE711", m_glyphSmall.Get(), close, hot ? m_c.text : m_c.text2);
     }
     return y + h + 4;
@@ -765,8 +819,10 @@ float SettingsWindow::BuildDevices(ID2D1RenderTarget* rt, int flow, float left, 
     const float h = kListPad * 2 + static_cast<float>(std::max<size_t>(rows.size(), 1)) * kDeviceRowH;
     Card(rt, D2D1::RectF(left, y, right, y + h), {});
     if (rows.empty()) {
-        Text(rt, flow == 0 ? L"No playback devices found" : L"No microphones found", m_body.Get(),
-             D2D1::RectF(left + kInset, y + kListPad, right - kInset, y + kListPad + kDeviceRowH), m_c.text3);
+        const wchar_t* empty = flow == 0 ? L"No playback devices found" : L"No microphones found";
+        const D2D1_RECT_F rect = D2D1::RectF(left + kInset, y + kListPad, right - kInset, y + kListPad + kDeviceRowH);
+        AddText(Kind::Note, empty, rect);
+        Text(rt, empty, m_body.Get(), rect, m_c.text3);
     }
     for (size_t i = 0; i < rows.size(); ++i) {
         const float top = y + kListPad + static_cast<float>(i) * kDeviceRowH;
@@ -777,7 +833,6 @@ float SettingsWindow::BuildDevices(ID2D1RenderTarget* rt, int flow, float left, 
 
 void SettingsWindow::BuildDeviceRow(ID2D1RenderTarget* rt, int flow, int index, D2D1_RECT_F rect) {
     const DeviceRow& row = m_rows[flow][static_cast<size_t>(index)];
-    const Settings& s = m_app.GetSettings();
     const Flow f = flow == 0 ? Flow::Output : Flow::Input;
     const Target target{Kind::Device, flow, index};
     const Target rename{Kind::Rename, flow, index};
@@ -791,36 +846,23 @@ void SettingsWindow::BuildDeviceRow(ID2D1RenderTarget* rt, int flow, int index, 
     const bool showPencil = hot || focused;
     if (showPencil) AddHit(rename, pencil, false);  // after the row, so it wins the hit test
 
-    // Name, and what else identifies the device.
-    const std::wstring defaultName = m_app.DefaultDeviceName(row.device, f);
-    auto nick = s.nicknames.find(row.device.id);
-    const bool hasNickname = nick != s.nicknames.end() && !nick->second.empty();
-    const std::wstring name = hasNickname ? nick->second : defaultName;
-    std::wstring detail;
-    if (!row.connected)
-        detail = L"Not connected";
-    else if (hasNickname)
-        detail = defaultName;
-    else if (defaultName == row.device.name)
-        detail = CleanAdapterName(row.device.adapter);
-    else if (defaultName != row.device.fullName)
-        detail = row.device.name;  // named by its hardware, so show what Windows calls it
-    if (util::EqualsNoCase(detail, name)) detail.clear();
+    const DeviceLabels labels = LabelsFor(flow, index);
+    const std::wstring& name = labels.name;
+    const std::wstring& detail = labels.detail;
 
     float textRight = rect.right - 46;
     const float nameLeft = rect.left + kNameLeft;
-    const bool current = row.connected && row.device.id == m_app.DefaultId(f);
-    if (current) {
+    if (labels.current) {
         const float w = TextWidth(m_caption.Get(), L"Current");
-        Text(rt, L"Current", m_caption.Get(), D2D1::RectF(textRight - w, cy - 9, textRight + 1, cy + 9), m_c.accentText);
+        Text(rt, L"Current", m_caption.Get(), D2D1::RectF(textRight - w, cy - 9, textRight + 1, cy + 9),
+             m_c.highContrast ? m_c.text : m_c.accentText);
         textRight -= w + 12;
     }
     if (renaming) m_editRect = D2D1::RectF(nameLeft, cy - 14, textRight - 8, cy + 14);
     if (!rt) return;
 
-    if (hot || m_pressed == target) Fill(rt, rect, kRadius, m_pressed == target ? m_c.subtlePressed : m_c.subtleHover);
-    const bool ticked = Has(flow == 0 ? s.outputCycle : s.inputCycle, row.device.id);
-    Checkbox(rt, D2D1::RectF(rect.left + 12, cy - 10, rect.left + 32, cy + 10), ticked, hot);
+    if (hot || m_pressed == target) Hover(rt, rect, kRadius, m_pressed == target);
+    Checkbox(rt, D2D1::RectF(rect.left + 12, cy - 10, rect.left + 32, cy + 10), labels.ticked, hot);
     Text(rt, std::wstring(1, App::DeviceGlyph(row.device, f)), m_glyph.Get(),
          D2D1::RectF(rect.left + 42, cy - 10, rect.left + 62, cy + 10), row.connected ? m_c.text2 : m_c.textDisabled);
 
@@ -840,20 +882,24 @@ void SettingsWindow::BuildDeviceRow(ID2D1RenderTarget* rt, int flow, int index, 
 
     if (showPencil) {
         const bool pencilHot = IsHot(Kind::Rename, flow, index);
-        if (pencilHot) Fill(rt, pencil, kRadius, m_pressed == rename ? m_c.subtlePressed : m_c.subtleHover);
+        if (pencilHot) Hover(rt, pencil, kRadius, m_pressed == rename);
         Text(rt, std::wstring(1, glyph::Edit), m_glyphSmall.Get(), pencil, pencilHot ? m_c.text : m_c.text2);
     }
     FocusRing(rt, target, rect, kRadius);
 }
 
 float SettingsWindow::Header(ID2D1RenderTarget* rt, const wchar_t* text, float left, float y) {
-    Text(rt, text, m_bodyStrong.Get(), D2D1::RectF(left + 2, y + 16, left + 400, y + 36), m_c.text);
+    const D2D1_RECT_F rect = D2D1::RectF(left + 2, y + 16, left + 400, y + 36);
+    AddText(Kind::Heading, text, rect);
+    Text(rt, text, m_bodyStrong.Get(), rect, m_c.text);
     return y + kHeaderH;
 }
 
 float SettingsWindow::Caption(ID2D1RenderTarget* rt, const std::wstring& text, D2D1_COLOR_F color, float left,
                               float right, float y) {
-    Text(rt, text, m_caption.Get(), D2D1::RectF(left + 2, y + 6, right, y + 24), color);
+    const D2D1_RECT_F rect = D2D1::RectF(left + 2, y + 6, right, y + 24);
+    AddText(Kind::Note, text, rect);
+    Text(rt, text, m_caption.Get(), rect, color);
     return y + 26;
 }
 
@@ -923,9 +969,9 @@ void SettingsWindow::HotkeyControl(ID2D1RenderTarget* rt, int which, float right
         Stroke(rt, box, kRadius, m_c.accent, 1.5f);
     } else if (!placeholder.empty()) {
         Fill(rt, box, kRadius, m_pressed == target ? m_c.controlPressed : hot ? m_c.controlHover : m_c.control);
-        Stroke(rt, box, kRadius, m_c.controlStroke);
+        Stroke(rt, box, kRadius, hot && m_c.highContrast ? m_c.accent : m_c.controlStroke);
     } else if (hot) {
-        Fill(rt, box, kRadius, m_pressed == target ? m_c.subtlePressed : m_c.subtleHover);
+        Hover(rt, box, kRadius, m_pressed == target);
     }
 
     if (!placeholder.empty()) {
@@ -974,7 +1020,7 @@ void SettingsWindow::FieldControl(ID2D1RenderTarget* rt, int which, const std::w
     const D2D1_RECT_F textRect = D2D1::RectF(box.left + 11, box.top, box.right - 11, box.bottom);
     const Target target{Kind::Field, which, 0};
     const bool editing = m_edit && m_editTarget == target;
-    if (enabled) AddHit(target, box, true);
+    AddHit(target, box, enabled);  // listed even when off, so a screen reader can say it's unavailable
     if (editing) m_editRect = textRect;
     if (!rt) return;
 
@@ -986,7 +1032,9 @@ void SettingsWindow::FieldControl(ID2D1RenderTarget* rt, int which, const std::w
     }
     const bool hot = enabled && m_hot == target;
     Fill(rt, box, kRadius, !enabled ? m_c.controlAlt : hot ? m_c.controlHover : m_c.control);
-    Stroke(rt, box, kRadius, m_c.controlStroke);
+    Stroke(rt, box, kRadius, !enabled && m_c.highContrast ? m_c.textDisabled
+                             : hot && m_c.highContrast    ? m_c.accent
+                                                          : m_c.controlStroke);
     if (enabled)
         Fill(rt, D2D1::RectF(box.left + kRadius, box.bottom - 1, box.right - kRadius, box.bottom), 0,
              WithAlpha(m_c.controlStrong, 0.7f));
@@ -994,17 +1042,19 @@ void SettingsWindow::FieldControl(ID2D1RenderTarget* rt, int which, const std::w
     FocusRing(rt, target, box, kRadius);
 }
 
-void SettingsWindow::SegmentControl(ID2D1RenderTarget* rt, int which, const std::vector<const wchar_t*>& labels,
-                                    int selected, float right, float cy) {
+void SettingsWindow::SegmentControl(ID2D1RenderTarget* rt, int which, int selected, float right, float cy) {
+    const auto& labels = kSegmentOptions[which];
+    constexpr size_t count = std::size(kSegmentOptions[0]);
     float optionW = 68.0f;
     for (const wchar_t* l : labels) optionW = std::max(optionW, TextWidth(m_center.Get(), l) + 28.0f);
-    const float total = optionW * static_cast<float>(labels.size()) + 4.0f;
+    const float total = optionW * static_cast<float>(count) + 4.0f;
     const D2D1_RECT_F track = D2D1::RectF(right - total, cy - 16, right, cy + 16);
+    AddHit({Kind::Segment, which, -1}, track, false);  // the group, for screen readers; not clickable itself
     if (rt) {
         Fill(rt, track, kRadius + 1, m_c.controlAlt);
         Stroke(rt, track, kRadius + 1, m_c.controlStroke);
     }
-    for (size_t i = 0; i < labels.size(); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         const float x = track.left + 2 + optionW * static_cast<float>(i);
         const D2D1_RECT_F option = D2D1::RectF(x, track.top + 2, x + optionW, track.bottom - 2);
         const Target target{Kind::Segment, which, static_cast<int>(i)};
@@ -1012,12 +1062,12 @@ void SettingsWindow::SegmentControl(ID2D1RenderTarget* rt, int which, const std:
         if (!rt) continue;
         const bool isSelected = static_cast<int>(i) == selected;
         if (isSelected) {
-            Fill(rt, option, kRadius, m_c.selected);
+            Fill(rt, option, kRadius, m_c.selection);
             Stroke(rt, option, kRadius, m_c.controlStroke);
         } else if (m_hot == target) {
-            Fill(rt, option, kRadius, m_pressed == target ? m_c.subtlePressed : m_c.subtleHover);
+            Hover(rt, option, kRadius, m_pressed == target);
         }
-        Text(rt, labels[i], m_center.Get(), option, isSelected ? m_c.text : m_c.text2);
+        Text(rt, labels[i], m_center.Get(), option, isSelected ? m_c.selectionText : m_c.text2);
     }
     FocusRing(rt, {Kind::Segment, which, 0}, track, kRadius + 1);
 }
@@ -1033,13 +1083,24 @@ void SettingsWindow::Checkbox(ID2D1RenderTarget* rt, D2D1_RECT_F rect, bool chec
     }
 }
 
+void SettingsWindow::Hover(ID2D1RenderTarget* rt, D2D1_RECT_F rect, float radius, bool pressed) {
+    if (m_c.highContrast)  // contrast themes show hover as an outline in the highlight color
+        Stroke(rt, Inflate(rect, -0.5f), radius, m_c.accent, pressed ? 2.0f : 1.0f);
+    else
+        Fill(rt, rect, radius, pressed ? m_c.subtlePressed : m_c.subtleHover);
+}
+
 void SettingsWindow::FocusRing(ID2D1RenderTarget* rt, const Target& target, D2D1_RECT_F rect, float radius) {
     if (!rt || !m_keyboardCues || m_edit || m_recording >= 0 || GetFocus() != m_hwnd || !IsFocused(target)) return;
     Stroke(rt, Inflate(rect, 3.0f), radius + 3.0f, m_c.focus, 2.0f);
 }
 
 void SettingsWindow::AddHit(const Target& target, D2D1_RECT_F rect, bool focusable) {
-    m_hits.push_back({target, rect, focusable});
+    m_hits.push_back({target, rect, focusable, {}});
+}
+
+void SettingsWindow::AddText(Kind kind, const std::wstring& text, D2D1_RECT_F rect) {
+    if (!text.empty()) m_hits.push_back({{kind, m_textCount++, 0}, rect, false, text});
 }
 
 void SettingsWindow::Text(ID2D1RenderTarget* rt, const std::wstring& text, IDWriteTextFormat* format,
@@ -1090,8 +1151,19 @@ LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         self->m_hwnd = hwnd;
     }
     auto* self = reinterpret_cast<SettingsWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (self && self->m_hwnd == hwnd) return self->HandleMessage(msg, wp, lp);
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    if (!self || self->m_hwnd != hwnd) return DefWindowProcW(hwnd, msg, wp, lp);
+    // Once a screen reader is attached, tell it what each message changed.
+    // Messages that can't change anything it hears are skipped.
+    const bool watch = self->m_a11yRoot && msg != WM_GETOBJECT && msg != WM_PAINT && msg != WM_NCHITTEST &&
+                       msg != WM_SETCURSOR && msg != WM_MOUSEMOVE && msg != WM_ERASEBKGND &&
+                       msg != WM_DESTROY && msg != WM_NCDESTROY && msg != kMsgA11yActivate &&
+                       UiaClientsAreListening();
+    if (!watch) return self->HandleMessage(msg, wp, lp);
+    const A11yState before = self->CaptureA11yState();
+    const std::shared_ptr<SettingsWindow*> link = self->m_a11yLink;
+    const LRESULT result = self->HandleMessage(msg, wp, lp);
+    if (*link == self && self->m_hwnd == hwnd) self->RaiseA11yEvents(before);
+    return result;
 }
 
 LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
@@ -1128,12 +1200,18 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SETTINGCHANGE:
-            if (lp && CompareStringOrdinal(reinterpret_cast<LPCWSTR>(lp), -1, L"ImmersiveColorSet", -1, TRUE) ==
-                          CSTR_EQUAL) {
+            if (wp == SPI_SETHIGHCONTRAST ||
+                (lp && CompareStringOrdinal(reinterpret_cast<LPCWSTR>(lp), -1, L"ImmersiveColorSet", -1, TRUE) ==
+                           CSTR_EQUAL)) {
                 LoadPalette();
                 ApplyWindowTheme();
                 Invalidate();
             }
+            break;
+        case WM_SYSCOLORCHANGE:
+            LoadPalette();
+            ApplyWindowTheme();
+            Invalidate();
             break;
         case WM_DWMCOLORIZATIONCOLORCHANGED:
             LoadPalette();
@@ -1287,10 +1365,37 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLOSE:
             DestroyWindow(m_hwnd);
             return 0;
+        case kMsgA11yActivate: {
+            const std::vector<Target> queue = std::exchange(m_a11yQueue, {});
+            for (const Target& target : queue) {
+                if (!m_hwnd || !A11yExists(target) || !Describe(target).enabled) continue;
+                const bool watch = m_a11yRoot && UiaClientsAreListening();
+                A11yState before;
+                if (watch) before = CaptureA11yState(target);
+                A11yActivate(target);
+                if (watch && m_hwnd) RaiseA11yEvents(before);
+            }
+            return 0;
+        }
+        case WM_GETOBJECT:
+            if (static_cast<long>(lp) == static_cast<long>(UiaRootObjectId)) {
+                if (!m_a11yRoot) m_a11yRoot = SettingsElement::Create(m_a11yLink, {});
+                if (m_a11yRoot) return UiaReturnRawElementProvider(m_hwnd, wp, lp, m_a11yRoot.Get());
+            }
+            break;
         case WM_DESTROY:
             m_closing = true;
             FinishEdit(true);
             StopRecording();
+            m_a11yQueue.clear();
+            if (m_a11yRoot) {
+                // Clients may hold elements for a while; they now fail cleanly.
+                *m_a11yLink = nullptr;
+                UiaReturnRawElementProvider(m_hwnd, 0, 0, nullptr);
+                UiaDisconnectProvider(m_a11yRoot.Get());
+                m_a11yRoot.Reset();
+                m_a11yLink = std::make_shared<SettingsWindow*>(this);  // fresh link should it open again
+            }
             return 0;
         case WM_NCDESTROY:
             m_hwnd = nullptr;
@@ -1382,11 +1487,308 @@ bool SettingsWindow::IsFocused(const Target& target) const {
     return m_focus == target;
 }
 
+// ---------------------------------------------------------------------------
+// Screen readers: the model behind SettingsElement (SettingsAccessibility.cpp)
+// ---------------------------------------------------------------------------
+
+bool SettingsWindow::IsPointerTarget(const Target& target) {
+    // Text, and a segmented control as a whole, exist only for screen readers.
+    return target.kind != Kind::Heading && target.kind != Kind::Note &&
+           !(target.kind == Kind::Segment && target.b < 0);
+}
+
+void SettingsWindow::EnsureLayout() {
+    if (m_layoutDirty && m_hwnd) Build(nullptr);
+}
+
+std::vector<SettingsWindow::Target> SettingsWindow::A11yChildren(const Target& parent) {
+    EnsureLayout();
+    std::vector<Target> out;
+    for (const Hit& h : m_hits) {
+        const Target& t = h.target;
+        if (parent.kind == Kind::None) {
+            // The pencil is the mouse's way to rename; F2 is the keyboard's.
+            if (t.kind != Kind::Rename && !(t.kind == Kind::Segment && t.b >= 0)) out.push_back(t);
+        } else if (parent.kind == Kind::Segment && parent.b < 0) {
+            if (t.kind == Kind::Segment && t.a == parent.a && t.b >= 0) out.push_back(t);
+        }
+    }
+    return out;
+}
+
+SettingsWindow::Target SettingsWindow::A11yParent(const Target& target) const {
+    if (target.kind == Kind::Segment && target.b >= 0) return {Kind::Segment, target.a, -1};
+    return {};
+}
+
+bool SettingsWindow::A11yExists(const Target& target) {
+    if (target.kind == Kind::None) return true;
+    EnsureLayout();
+    return FindHit(target) != nullptr;
+}
+
+SettingsWindow::A11yInfo SettingsWindow::Describe(const Target& t) {
+    A11yInfo info;
+    const Settings& s = m_app.GetSettings();
+    switch (t.kind) {
+        case Kind::Device:
+        case Kind::Rename: {
+            const DeviceLabels labels = LabelsFor(t.a, t.b);
+            info.controlType = UIA_CheckBoxControlTypeId;
+            info.name = labels.name;
+            if (!labels.detail.empty()) info.name += L", " + labels.detail;
+            if (labels.current) info.name += L", current";
+            info.help = L"Ticked devices are the ones Switch goes through. F2 renames it.";
+            info.toggle = labels.ticked ? 1 : 0;
+            info.focusable = true;
+            break;
+        }
+        case Kind::Hotkey: {
+            if (t.a < 0 || t.a > 2) break;
+            const Hotkey& key = t.a == 0 ? s.holdHotkey : t.a == 1 ? s.outputHotkey : s.inputHotkey;
+            info.controlType = UIA_ButtonControlTypeId;
+            info.value = m_recording == t.a ? L"press the keys" : key.IsSet() ? key.ToDisplay() : L"not set";
+            info.name = std::wstring(kShortcutTitles[t.a]) + L": " + info.value;
+            info.help = t.a == 0 ? std::wstring(kHoldDescription) + L". Press Space to change it."
+                                 : std::wstring(L"Press Space to change it.");
+            info.invoke = true;
+            info.hasValue = true;
+            info.focusable = true;
+            break;
+        }
+        case Kind::Toggle: {
+            if (t.a < 0 || t.a > 2) break;
+            const bool on = t.a == kToggleVoice ? s.voiceEnabled
+                            : t.a == kToggleCalls ? s.switchCommunications
+                                                  : m_startupEnabled;
+            info.controlType = UIA_ButtonControlTypeId;
+            info.localizedType = L"toggle switch";
+            info.name = kToggleTitles[t.a];
+            info.help = kToggleDescriptions[t.a];
+            if (t.a == kToggleVoice && s.voiceEnabled && !m_app.VoiceError().empty()) info.help = m_app.VoiceError();
+            if (t.a == kToggleStartup && !m_startupError.empty()) info.help = m_startupError;
+            info.toggle = on ? 1 : 0;
+            info.focusable = true;
+            break;
+        }
+        case Kind::Field:
+            if (t.a < 0 || t.a > 1) break;
+            info.controlType = UIA_EditControlTypeId;
+            info.name = kWordTitles[t.a];
+            info.help = L"Separate words with commas. Press Enter to change them.";
+            info.value = util::Join(t.a == 0 ? s.outputWords : s.inputWords, L", ");
+            info.hasValue = true;
+            info.readOnly = !s.voiceEnabled;
+            info.enabled = s.voiceEnabled;
+            info.focusable = s.voiceEnabled;
+            break;
+        case Kind::Segment: {
+            if (t.a < 0 || t.a > 1) break;
+            if (t.b < 0) {
+                info.controlType = UIA_GroupControlTypeId;
+                info.name = kSegmentTitles[t.a];
+                break;
+            }
+            if (t.b > 2) break;
+            const int current = t.a == kSegmentSound ? SoundIndex(s.sound) : PanelIndex(s.overlay);
+            info.controlType = UIA_RadioButtonControlTypeId;
+            info.name = kSegmentOptions[t.a][t.b];
+            info.selected = t.b == current ? 1 : 0;
+            info.focusable = true;
+            break;
+        }
+        case Kind::Link:
+            info.controlType = UIA_HyperlinkControlTypeId;
+            info.name = kLinkText;
+            info.invoke = true;
+            info.focusable = true;
+            break;
+        case Kind::WelcomeClose:
+            info.controlType = UIA_ButtonControlTypeId;
+            info.name = L"Close the welcome note";
+            info.invoke = true;
+            break;
+        case Kind::Heading:
+        case Kind::Note:
+            if (const Hit* hit = FindHit(t)) info.name = hit->text;
+            info.controlType = UIA_TextControlTypeId;
+            if (t.kind == Kind::Heading) info.headingLevel = HeadingLevel2;
+            break;
+        default:
+            break;
+    }
+    return info;
+}
+
+RECT SettingsWindow::A11yScreenRect(const Target& target) {
+    RECT r = {};
+    EnsureLayout();
+    const Hit* hit = FindHit(target);
+    if (!hit || !m_hwnd) return r;
+    const float scale = Scale();
+    r.left = std::lround(hit->rect.left * scale);
+    r.right = std::lround(hit->rect.right * scale);
+    r.top = std::lround((hit->rect.top - m_scroll) * scale);
+    r.bottom = std::lround((hit->rect.bottom - m_scroll) * scale);
+    MapWindowPoints(m_hwnd, nullptr, reinterpret_cast<POINT*>(&r), 2);
+    return r;
+}
+
+SettingsWindow::Target SettingsWindow::A11yFocus() const {
+    if (!m_hwnd || m_edit) return {};  // the text box is a window of its own
+    Target focus = m_focus;
+    if (focus.kind == Kind::Segment) {
+        const Settings& s = m_app.GetSettings();
+        focus.b = focus.a == kSegmentSound ? SoundIndex(s.sound) : PanelIndex(s.overlay);
+    } else if (focus.kind == Kind::Rename) {
+        focus.kind = Kind::Device;
+    }
+    return focus;
+}
+
+void SettingsWindow::A11ySetFocus(const Target& target) {
+    if (!m_hwnd || !Describe(target).focusable) return;
+    FinishEdit(true);
+    StopRecording();
+    m_focus = target.kind == Kind::Segment ? Target{Kind::Segment, target.a, 0} : target;
+    m_keyboardCues = true;
+    if (GetForegroundWindow() != m_hwnd) SetForegroundWindow(m_hwnd);  // screen readers may move focus here
+    ::SetFocus(m_hwnd);
+    EnsureLayout();
+    if (const Hit* hit = FindHit(target)) EnsureVisible(hit->rect);
+    Invalidate();
+}
+
+void SettingsWindow::A11yActivate(const Target& target) {
+    switch (target.kind) {
+        case Kind::Device:
+        case Kind::Hotkey:
+        case Kind::Toggle:
+        case Kind::Link:
+        case Kind::WelcomeClose:
+            Activate(target, false);
+            break;
+        case Kind::Segment:
+            if (target.b < 0) break;
+            m_focus = {Kind::Segment, target.a, 0};
+            SelectSegment(target.a, target.b);
+            break;
+        default:
+            break;
+    }
+}
+
+void SettingsWindow::A11yQueueActivate(const Target& target) {
+    // A screen reader waits on these calls, so they return at once (as UI
+    // Automation asks of Invoke) and the work runs like a click would, from
+    // the message loop. Loading the speech engine inside the call, when
+    // voice is switched back on, left it unable to shut down.
+    if (!m_hwnd) return;
+    m_a11yQueue.push_back(target);
+    if (m_a11yQueue.size() == 1) PostMessageW(m_hwnd, kMsgA11yActivate, 0, 0);
+}
+
+bool SettingsWindow::A11ySetValue(const Target& target, const std::wstring& text) {
+    if (target.kind != Kind::Field || !m_app.GetSettings().voiceEnabled) return false;
+    if (m_edit && m_editTarget == target) FinishEdit(false);  // the new value wins over a half-typed one
+    CommitWords(target.a, text);
+    return true;
+}
+
+ComPtr<IRawElementProviderSimple> SettingsWindow::A11yProvider(const Target& target) {
+    if (target.kind == Kind::None && m_a11yRoot) return m_a11yRoot;
+    return SettingsElement::Create(m_a11yLink, target);
+}
+
+std::wstring SettingsWindow::NoticeText() const {
+    if (m_recording >= 0) return m_recordHint.empty() ? std::wstring(kRecordingHint) : m_recordHint;
+    const std::wstring& shortcut = !m_shortcutError.empty() ? m_shortcutError : m_app.HotkeyError();
+    if (!shortcut.empty()) return shortcut;
+    if (!m_startupError.empty()) return m_startupError;
+    if (m_app.GetSettings().voiceEnabled) return m_app.VoiceError();
+    return {};
+}
+
+SettingsWindow::A11yItem SettingsWindow::CaptureA11yItem(const Target& target) {
+    A11yItem item;
+    if (target.kind == Kind::None || !A11yExists(target)) return item;
+    const A11yInfo info = Describe(target);
+    item.target = target;
+    item.name = info.name;
+    item.value = info.value;
+    item.toggle = info.toggle;
+    return item;
+}
+
+SettingsWindow::A11yState SettingsWindow::CaptureA11yState(const Target& subject) {
+    A11yState state;
+    state.focus = CaptureA11yItem(A11yFocus());
+    if (subject.kind != Kind::None && subject != state.focus.target) state.subject = CaptureA11yItem(subject);
+    const Settings& s = m_app.GetSettings();
+    state.segment[kSegmentSound] = SoundIndex(s.sound);
+    state.segment[kSegmentPanel] = PanelIndex(s.overlay);
+    state.notice = NoticeText();
+    return state;
+}
+
+namespace {
+
+void RaiseStringChange(IRawElementProviderSimple* provider, PROPERTYID id, const std::wstring& before,
+                       const std::wstring& now) {
+    VARIANT oldValue = {}, newValue = {};
+    oldValue.vt = newValue.vt = VT_BSTR;
+    oldValue.bstrVal = SysAllocString(before.c_str());
+    newValue.bstrVal = SysAllocString(now.c_str());
+    if (oldValue.bstrVal && newValue.bstrVal) UiaRaiseAutomationPropertyChangedEvent(provider, id, oldValue, newValue);
+    VariantClear(&oldValue);
+    VariantClear(&newValue);
+}
+
+}  // namespace
+
+void SettingsWindow::RaiseA11yEvents(const A11yState& before) {
+    if (!m_a11yRoot || !m_hwnd || !UiaClientsAreListening()) return;
+    const A11yState now = CaptureA11yState(before.subject.target);
+
+    // Changes to an element: the one acted on, and the focused one if focus stayed.
+    auto compare = [&](const A11yItem& was, const A11yItem& is) {
+        if (was.target.kind == Kind::None || was.target != is.target) return;
+        auto provider = A11yProvider(is.target);
+        if (!provider) return;
+        if (was.toggle >= 0 && is.toggle >= 0 && was.toggle != is.toggle) {
+            VARIANT oldValue = {}, newValue = {};
+            oldValue.vt = newValue.vt = VT_I4;
+            oldValue.lVal = was.toggle ? ToggleState_On : ToggleState_Off;
+            newValue.lVal = is.toggle ? ToggleState_On : ToggleState_Off;
+            UiaRaiseAutomationPropertyChangedEvent(provider.Get(), UIA_ToggleToggleStatePropertyId, oldValue, newValue);
+        }
+        if (was.value != is.value) RaiseStringChange(provider.Get(), UIA_ValueValuePropertyId, was.value, is.value);
+        if (was.name != is.name) RaiseStringChange(provider.Get(), UIA_NamePropertyId, was.name, is.name);
+    };
+    compare(before.subject, now.subject);
+    if (now.focus.target == before.focus.target) compare(before.focus, now.focus);
+
+    // A newly chosen option of a segmented control.
+    for (int i = 0; i < 2; ++i) {
+        if (now.segment[i] == before.segment[i] || now.segment[i] < 0) continue;
+        if (auto provider = A11yProvider({Kind::Segment, i, now.segment[i]}))
+            UiaRaiseAutomationEvent(provider.Get(), UIA_SelectionItem_ElementSelectedEventId);
+    }
+
+    // Focus moved within the window (Tab, arrows, a closed text box).
+    if (now.focus.target != before.focus.target && now.focus.target.kind != Kind::None && ::GetFocus() == m_hwnd)
+        if (auto provider = A11yProvider(now.focus.target))
+            UiaRaiseAutomationEvent(provider.Get(), UIA_AutomationFocusChangedEventId);
+
+    // A hint or error appeared: read it out.
+    if (now.notice != before.notice && !now.notice.empty()) AnnounceNotice(m_a11yRoot.Get(), now.notice);
+}
+
 SettingsWindow::Target SettingsWindow::HitTest(int x, int y) const {
     const float dx = x / Scale();
     const float dy = y / Scale() + m_scroll;
     for (auto it = m_hits.rbegin(); it != m_hits.rend(); ++it)
-        if (Contains(it->rect, dx, dy)) return it->target;
+        if (IsPointerTarget(it->target) && Contains(it->rect, dx, dy)) return it->target;
     return {};
 }
 
@@ -1486,6 +1888,42 @@ bool SettingsWindow::EnsureSurface() {
 
 void SettingsWindow::LoadPalette() {
     Palette& c = m_c;
+    if (gfx::HighContrast()) {
+        // Only the theme's own colors, each used for what it's meant for.
+        const D2D1_COLOR_F window = gfx::SysColor(COLOR_WINDOW), text = gfx::SysColor(COLOR_WINDOWTEXT);
+        const D2D1_COLOR_F gray = gfx::SysColor(COLOR_GRAYTEXT), face = gfx::SysColor(COLOR_BTNFACE);
+        const D2D1_COLOR_F faceText = gfx::SysColor(COLOR_BTNTEXT), highlight = gfx::SysColor(COLOR_HIGHLIGHT);
+        const D2D1_COLOR_F highlightText = gfx::SysColor(COLOR_HIGHLIGHTTEXT);
+        const D2D1_COLOR_F clear = D2D1::ColorF(0, 0, 0, 0);
+        c.light = 0.2126f * window.r + 0.7152f * window.g + 0.0722f * window.b > 0.5f;
+        c.highContrast = true;
+        c.bg = c.card = c.field = window;
+        c.cardStroke = c.divider = gray;
+        c.text = c.text2 = c.text3 = text;
+        c.textDisabled = gray;
+        c.control = c.controlHover = c.controlPressed = face;
+        c.controlStroke = c.controlStrong = faceText;
+        c.controlAlt = window;
+        c.selected = window;
+        c.subtleHover = c.subtlePressed = clear;  // hover shows as an outline instead
+        c.accent = c.accentHover = highlight;
+        c.onAccent = highlightText;
+        c.accentText = gfx::SysColor(COLOR_HOTLIGHT);
+        c.selection = highlight;
+        c.selectionText = highlightText;
+        c.error = text;
+        c.focus = text;
+    } else {
+        LoadThemePalette();
+    }
+    if (m_editBrush) DeleteObject(m_editBrush);
+    m_editBrush = CreateSolidBrush(ToColorRef(c.field));
+    if (m_edit) InvalidateRect(m_edit, nullptr, TRUE);  // WS_CLIPCHILDREN keeps it out of our repaint
+}
+
+void SettingsWindow::LoadThemePalette() {
+    Palette& c = m_c;
+    c.highContrast = false;
     c.light = gfx::AppsUseLightTheme();
     if (c.light) {
         c.bg = Rgb(0xF3F3F3);
@@ -1537,13 +1975,20 @@ void SettingsWindow::LoadPalette() {
         c.field = Rgb(0x1F1F1F);
     }
     c.accentHover = WithAlpha(c.accent, 0.9f);
-    if (m_editBrush) DeleteObject(m_editBrush);
-    m_editBrush = CreateSolidBrush(ToColorRef(c.field));
-    if (m_edit) InvalidateRect(m_edit, nullptr, TRUE);  // WS_CLIPCHILDREN keeps it out of our repaint
+    c.selection = c.selected;
+    c.selectionText = c.text;
 }
 
 void SettingsWindow::ApplyWindowTheme() {
     if (!m_hwnd) return;
+    if (m_c.highContrast) {
+        // The contrast theme draws the title bar itself.
+        const BOOL dark = FALSE;
+        DwmSetWindowAttribute(m_hwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
+        const COLORREF caption = 0xFFFFFFFF;  // DWMWA_COLOR_DEFAULT
+        DwmSetWindowAttribute(m_hwnd, kDwmCaptionColor, &caption, sizeof(caption));
+        return;
+    }
     // Title bar to match: dark mode (Windows 10 2004+), and the same color as
     // the window on Windows 11. Ignored where unsupported.
     const BOOL dark = m_c.light ? FALSE : TRUE;
@@ -1553,5 +1998,6 @@ void SettingsWindow::ApplyWindowTheme() {
 }
 
 void SettingsWindow::Invalidate() {
+    m_layoutDirty = true;
     if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
 }

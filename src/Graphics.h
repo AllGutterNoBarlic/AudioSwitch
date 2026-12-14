@@ -42,11 +42,19 @@ ComPtr<IDWriteTextFormat> CreateTextFormat(const wchar_t* family, float size,
 
 struct Theme {
     bool light = false;
+    bool highContrast = false;  // system colors only: no shadows or translucency
     D2D1_COLOR_F panel, border, text, textSecondary, subtle, divider;
     D2D1_COLOR_F accent, onAccent, success, warning, error;
 };
-// Follows the taskbar/shell light-dark setting and the user's accent color.
+// Follows the taskbar/shell light-dark setting and the user's accent color,
+// or the high contrast theme's colors when one is on.
 Theme CurrentTheme();
+// A high contrast theme is on: draw with SysColor() only.
+bool HighContrast();
+// GetSysColor as a Direct2D color.
+D2D1_COLOR_F SysColor(int index);
+// The color the taskbar draws its icons in.
+D2D1_COLOR_F TaskbarInk();
 // A shade from the accent palette Windows derives from the user's accent
 // color: 0 Light3, 1 Light2, 2 Light1, 3 Accent, 4 Dark1, 5 Dark2, 6 Dark3.
 D2D1_COLOR_F AccentShade(int index, D2D1_COLOR_F fallback);

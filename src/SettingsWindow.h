@@ -6,8 +6,11 @@
 #include "Settings.h"
 
 #include <functional>
+#include <memory>
 
 class App;
+class SettingsElement;
+struct IRawElementProviderSimple;
 
 // The Settings window. Drawn with Direct2D in the Windows 11 style and
 // following the Windows light/dark setting. Every change applies (and is
@@ -27,12 +30,15 @@ public:
     void Refresh();
 
 private:
-    // Something that can be hovered, clicked or focused.
-    enum class Kind { None, Device, Rename, Hotkey, Toggle, Field, Segment, Link, WelcomeClose };
+    friend class SettingsElement;  // its screen reader view (SettingsAccessibility.cpp)
+
+    // Something that can be hovered, clicked or focused, or text a screen
+    // reader reads (Heading, Note).
+    enum class Kind { None, Device, Rename, Hotkey, Toggle, Field, Segment, Link, WelcomeClose, Heading, Note };
     struct Target {
         Kind kind = Kind::None;
-        int a = 0;  // which control (device list: 0 playback, 1 microphone)
-        int b = 0;  // which item within it (device row, segment option)
+        int a = 0;  // which control (device list: 0 playback, 1 microphone); text: its number
+        int b = 0;  // which item within it (device row, segment option; -1 is the whole segment control)
         bool operator==(const Target& o) const { return kind == o.kind && a == o.a && b == o.b; }
         bool operator!=(const Target& o) const { return !(*this == o); }
     };
@@ -40,18 +46,54 @@ private:
         Target target;
         D2D1_RECT_F rect;  // content coordinates, DIPs
         bool focusable;
+        std::wstring text;  // Heading and Note only
     };
     struct DeviceRow {
         AudioDevice device;
         bool connected = true;
     };
+    // What a device row says.
+    struct DeviceLabels {
+        std::wstring name;    // nickname, or the name Windows gives it
+        std::wstring detail;  // what else identifies it, or "Not connected"
+        bool current = false;
+        bool ticked = false;
+        bool connected = true;
+    };
+    // An element as a screen reader sees it.
+    struct A11yInfo {
+        long controlType = 0;  // UIA_*ControlTypeId
+        std::wstring name, help, localizedType, value;
+        bool enabled = true;
+        bool focusable = false;
+        bool invoke = false;    // Invoke pattern
+        int toggle = -1;        // Toggle pattern: -1 none, else 0 off / 1 on
+        int selected = -1;      // SelectionItem pattern: -1 none, else 0 / 1
+        bool hasValue = false;  // Value pattern
+        bool readOnly = true;
+        int headingLevel = 0;
+    };
+    // What a screen reader was last told, to compare after a change.
+    struct A11yItem {
+        Target target;
+        std::wstring name, value;
+        int toggle = -1;
+    };
+    struct A11yState {
+        A11yItem focus;
+        A11yItem subject;  // what a screen reader acted on, if not the focus
+        int segment[2] = {-1, -1};  // chosen option of each segmented control
+        std::wstring notice;
+    };
     struct Palette {
         bool light = false;
+        bool highContrast = false;
         D2D1_COLOR_F bg, card, cardStroke, divider;
         D2D1_COLOR_F text, text2, text3, textDisabled;
         D2D1_COLOR_F control, controlHover, controlPressed, controlStroke, controlStrong, controlAlt, selected;
         D2D1_COLOR_F subtleHover, subtlePressed;
         D2D1_COLOR_F accent, accentHover, onAccent, accentText;
+        D2D1_COLOR_F selection, selectionText;  // the chosen option of a segmented control
         D2D1_COLOR_F error, focus, field;
     };
     enum Toggle { kToggleVoice, kToggleCalls, kToggleStartup };
@@ -81,6 +123,29 @@ private:
     void FinishEdit(bool commit);
     void PositionEdit();
     void PostEndEdit(EndEdit how);
+    void CommitWords(int which, const std::wstring& text);
+    void CommitNickname(int flow, int index, const std::wstring& text);
+    DeviceLabels LabelsFor(int flow, int index) const;
+
+    // Screen readers (UI Automation). Elements are addressed by Target and
+    // looked up in the current layout on every call.
+    void EnsureLayout();
+    std::vector<Target> A11yChildren(const Target& parent);
+    Target A11yParent(const Target& target) const;
+    bool A11yExists(const Target& target);
+    A11yInfo Describe(const Target& target);
+    RECT A11yScreenRect(const Target& target);
+    Target A11yFocus() const;
+    void A11ySetFocus(const Target& target);
+    void A11yActivate(const Target& target);
+    void A11yQueueActivate(const Target& target);
+    bool A11ySetValue(const Target& target, const std::wstring& text);
+    ComPtr<IRawElementProviderSimple> A11yProvider(const Target& target);
+    A11yItem CaptureA11yItem(const Target& target);
+    A11yState CaptureA11yState(const Target& subject = {});
+    void RaiseA11yEvents(const A11yState& before);
+    std::wstring NoticeText() const;
+    static bool IsPointerTarget(const Target& target);
 
     // Layout and drawing: one pass that records hit areas and, given a
     // render target, draws.
@@ -98,11 +163,12 @@ private:
     void ToggleControl(ID2D1RenderTarget* rt, int which, bool on, float right, float cy);
     void FieldControl(ID2D1RenderTarget* rt, int which, const std::wstring& text, bool enabled, float right,
                       float cy);
-    void SegmentControl(ID2D1RenderTarget* rt, int which, const std::vector<const wchar_t*>& labels, int selected,
-                        float right, float cy);
+    void SegmentControl(ID2D1RenderTarget* rt, int which, int selected, float right, float cy);
     void Checkbox(ID2D1RenderTarget* rt, D2D1_RECT_F rect, bool checked, bool hot);
+    void Hover(ID2D1RenderTarget* rt, D2D1_RECT_F rect, float radius, bool pressed);
     void FocusRing(ID2D1RenderTarget* rt, const Target& target, D2D1_RECT_F rect, float radius);
     void AddHit(const Target& target, D2D1_RECT_F rect, bool focusable);
+    void AddText(Kind kind, const std::wstring& text, D2D1_RECT_F rect);
 
     void Text(ID2D1RenderTarget* rt, const std::wstring& text, IDWriteTextFormat* format, D2D1_RECT_F rect,
               D2D1_COLOR_F color);
@@ -114,6 +180,7 @@ private:
     void Paint();
     bool EnsureSurface();
     void LoadPalette();
+    void LoadThemePalette();  // light or dark
     void ApplyWindowTheme();
     void Invalidate();
     float Scale() const { return m_dpi / 96.0f; }
@@ -152,6 +219,8 @@ private:
     std::wstring m_recordHint;
 
     std::vector<Hit> m_hits;
+    bool m_layoutDirty = true;  // m_hits may not match what the next paint shows
+    int m_textCount = 0;
     Target m_hot;
     Target m_pressed;
     Target m_focus;
@@ -171,6 +240,12 @@ private:
     HFONT m_editFont = nullptr;
     UINT m_editFontDpi = 0;
     HBRUSH m_editBrush = nullptr;
+
+    // Created when a screen reader first asks; elements check the link (set
+    // to null when the window goes) before touching it.
+    ComPtr<IRawElementProviderSimple> m_a11yRoot;
+    std::shared_ptr<SettingsWindow*> m_a11yLink;
+    std::vector<Target> m_a11yQueue;  // screen reader requests waiting for the message loop
 
     gfx::Dib m_dib;
     ComPtr<ID2D1DCRenderTarget> m_target;
