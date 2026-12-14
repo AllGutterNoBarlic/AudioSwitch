@@ -1,0 +1,13 @@
+# CMake build output
+/build/
+/out/
+CMakeUserPresets.json
+
+# Visual Studio / VS Code
+.vs/
+.vscode/
+*.user
+*.suo
+
+# A portable settings file next to a local build
+settings.ini

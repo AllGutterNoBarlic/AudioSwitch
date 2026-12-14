@@ -1,0 +1,1557 @@
+#include "SettingsWindow.h"
+
+#include "App.h"
+#include "DeviceCycle.h"
+#include "Hotkey.h"
+#include "Util.h"
+#include "Version.h"
+#include "resource.h"
+
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shellscalingapi.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+
+constexpr wchar_t kClassName[] = L"AudioSwitch.Settings";
+constexpr wchar_t kTitle[] = L"AudioSwitch Settings";
+constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN;
+constexpr UINT kMsgEndEdit = WM_APP + 1;
+constexpr UINT_PTR kEditSubclassId = 1;
+
+// Layout, in DIPs.
+constexpr float kWidth = 560.0f;
+constexpr float kPage = 20.0f;  // space left and right of the cards
+constexpr float kTopPad = 4.0f;
+constexpr float kHeaderH = 40.0f;
+constexpr float kDeviceRowH = 36.0f;
+constexpr float kListPad = 4.0f;
+constexpr float kRowH = 48.0f;
+constexpr float kRowTallH = 60.0f;
+constexpr float kCardRadius = 6.0f;
+constexpr float kRadius = 4.0f;
+constexpr float kInset = 16.0f;
+constexpr float kFieldW = 236.0f;
+constexpr float kNameLeft = 74.0f;  // device name, from the row's left edge
+constexpr float kMinHeight = 320.0f;
+constexpr float kMaxHeight = 1040.0f;
+constexpr float kWheelStep = 60.0f;
+
+// DWM attributes newer than some SDK headers.
+constexpr DWORD kDwmUseImmersiveDarkMode = 20;
+constexpr DWORD kDwmCaptionColor = 35;
+
+D2D1_COLOR_F Rgb(UINT32 rgb, float a = 1.0f) {
+    return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
+}
+D2D1_COLOR_F White(float a) { return D2D1::ColorF(1.0f, 1.0f, 1.0f, a); }
+D2D1_COLOR_F Black(float a) { return D2D1::ColorF(0.0f, 0.0f, 0.0f, a); }
+D2D1_COLOR_F WithAlpha(D2D1_COLOR_F c, float a) {
+    c.a *= a;
+    return c;
+}
+
+// `c` blended over an opaque background, as a GDI color.
+COLORREF ToColorRef(D2D1_COLOR_F c, D2D1_COLOR_F over = D2D1::ColorF(0, 0, 0)) {
+    auto channel = [&](float fg, float bg) {
+        return static_cast<BYTE>(std::lround(std::clamp(fg * c.a + bg * (1.0f - c.a), 0.0f, 1.0f) * 255.0f));
+    };
+    return RGB(channel(c.r, over.r), channel(c.g, over.g), channel(c.b, over.b));
+}
+
+D2D1_RECT_F Inflate(D2D1_RECT_F r, float d) {
+    return D2D1::RectF(r.left - d, r.top - d, r.right + d, r.bottom + d);
+}
+
+bool Contains(const D2D1_RECT_F& r, float x, float y) {
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+}
+
+bool Has(const std::vector<std::wstring>& list, const std::wstring& value) {
+    return std::find(list.begin(), list.end(), value) != list.end();
+}
+
+UINT HeldModifiers() {
+    UINT mods = 0;
+    if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) mods |= MOD_WIN;
+    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+    if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+    if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+    return mods;
+}
+
+std::wstring WindowText(HWND hwnd) {
+    const int len = GetWindowTextLengthW(hwnd);
+    std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+    GetWindowTextW(hwnd, text.data(), len + 1);
+    text.resize(static_cast<size_t>(len));
+    return text;
+}
+
+std::vector<std::wstring> ParseWords(const std::wstring& text) {
+    std::vector<std::wstring> out;
+    for (const auto& w : util::Split(text, L',')) {
+        std::wstring lower = util::ToLower(w);
+        if (!Has(out, lower)) out.push_back(lower);
+    }
+    return out;
+}
+
+int SoundIndex(SoundMode mode) {
+    return mode == SoundMode::Speech ? 1 : mode == SoundMode::Off ? 2 : 0;
+}
+int PanelIndex(OverlayMode mode) {
+    return mode == OverlayMode::Top ? 1 : mode == OverlayMode::Off ? 2 : 0;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Lifetime
+// ---------------------------------------------------------------------------
+
+SettingsWindow::SettingsWindow(App& app, HINSTANCE instance, HWND notifyWnd)
+    : m_app(app), m_instance(instance), m_notifyWnd(notifyWnd) {}
+
+SettingsWindow::~SettingsWindow() {
+    if (m_hwnd) DestroyWindow(m_hwnd);
+    if (m_editFont) DeleteObject(m_editFont);
+    if (m_editBrush) DeleteObject(m_editBrush);
+    if (m_iconSmall) DestroyIcon(m_iconSmall);
+}
+
+bool SettingsWindow::Open(bool welcome) {
+    m_welcome = welcome;
+
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = m_instance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(m_instance, MAKEINTRESOURCEW(IDI_APP));
+    wc.lpszClassName = kClassName;
+    RegisterClassExW(&wc);  // fails harmlessly when already registered
+
+    const wchar_t* ui = gfx::UiFont();
+    m_body = gfx::CreateTextFormat(ui, 14.0f);
+    m_bodyStrong = gfx::CreateTextFormat(ui, 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    m_caption = gfx::CreateTextFormat(ui, 12.0f);
+    m_keycap = gfx::CreateTextFormat(ui, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    m_center = gfx::CreateTextFormat(ui, 14.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+    m_glyph = gfx::CreateTextFormat(gfx::IconFont(), 16.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+    m_glyphSmall =
+        gfx::CreateTextFormat(gfx::IconFont(), 12.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+    m_wrap = gfx::CreateTextFormat(ui, 13.0f);
+    if (!m_body || !m_bodyStrong || !m_caption || !m_keycap || !m_center || !m_glyph || !m_glyphSmall || !m_wrap)
+        return false;
+    m_wrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    m_wrap->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    const DWRITE_TRIMMING noTrimming = {DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0};
+    m_wrap->SetTrimming(&noTrimming, nullptr);
+
+    LoadPalette();
+    RebuildRows();
+    m_startupEnabled = startup::IsEnabled();
+
+    // Open on the monitor the mouse is on, as tall as the content allows.
+    POINT pt = {};
+    GetCursorPos(&pt);
+    HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(monitor, &mi);
+    UINT dpiX = 96, dpiY = 96;
+    if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) dpiX = 96;
+    m_dpi = dpiX;
+    m_clientW = static_cast<int>(std::lround(kWidth * Scale()));
+    Build(nullptr);  // measures the content
+
+    const RECT& work = mi.rcWork;
+    const float available = (work.bottom - work.top) / Scale() * 0.88f;
+    const float height = std::clamp(m_contentHeight, kMinHeight, std::max(kMinHeight, std::min(available, kMaxHeight)));
+    RECT rc = {0, 0, m_clientW, static_cast<int>(std::lround(height * Scale()))};
+    AdjustWindowRectExForDpi(&rc, kStyle, FALSE, 0, m_dpi);
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    const int x = work.left + (work.right - work.left - w) / 2;
+    const int y = work.top + std::max(0L, (work.bottom - work.top - h) / 2);
+
+    m_hwnd = CreateWindowExW(0, kClassName, kTitle, kStyle, x, y, w, h, nullptr, nullptr, m_instance, this);
+    if (!m_hwnd) return false;
+    ApplyWindowTheme();
+    if (SUCCEEDED(LoadIconMetric(m_instance, MAKEINTRESOURCEW(IDI_APP), LIM_SMALL, &m_iconSmall)))
+        SendMessageW(m_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(m_iconSmall));
+
+    ShowWindow(m_hwnd, SW_SHOWNORMAL);
+    BringToFront();
+    return true;
+}
+
+void SettingsWindow::BringToFront() {
+    if (!m_hwnd) return;
+    if (IsIconic(m_hwnd)) ShowWindow(m_hwnd, SW_RESTORE);
+    SetForegroundWindow(m_hwnd);
+}
+
+void SettingsWindow::Refresh() {
+    // Rows are addressed by position, and a device that went away shifts the
+    // ones below it: keep focus, hover, a press and a rename on their device.
+    Target* const targets[] = {&m_editTarget, &m_focus, &m_hot, &m_pressed};
+    std::wstring ids[std::size(targets)];
+    for (size_t i = 0; i < std::size(targets); ++i) {
+        const Target& t = *targets[i];
+        if ((t.kind == Kind::Device || t.kind == Kind::Rename) && t.b < static_cast<int>(m_rows[t.a].size()))
+            ids[i] = m_rows[t.a][static_cast<size_t>(t.b)].device.id;
+    }
+    RebuildRows();
+    for (size_t i = 0; i < std::size(targets); ++i) {
+        Target& t = *targets[i];
+        if (t.kind != Kind::Device && t.kind != Kind::Rename) continue;
+        const auto& rows = m_rows[t.a];
+        auto it = std::find_if(rows.begin(), rows.end(), [&](const DeviceRow& r) { return r.device.id == ids[i]; });
+        if (it != rows.end()) {
+            t.b = static_cast<int>(it - rows.begin());
+        } else if (&t == &m_editTarget) {
+            if (m_edit) FinishEdit(false);  // the device is gone
+        } else {
+            t = {};
+        }
+    }
+    m_startupEnabled = startup::IsEnabled();
+    Invalidate();
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+void SettingsWindow::RebuildRows() {
+    const Settings& s = m_app.GetSettings();
+    for (int flow = 0; flow < 2; ++flow) {
+        const auto& active = flow == 0 ? m_app.Outputs() : m_app.Inputs();
+        const auto& cycle = flow == 0 ? s.outputCycle : s.inputCycle;
+        std::vector<DeviceRow> rows;
+        auto add = [&](const std::wstring& id) {
+            if (std::any_of(rows.begin(), rows.end(), [&](const DeviceRow& r) { return r.device.id == id; })) return;
+            auto it = std::find_if(active.begin(), active.end(), [&](const AudioDevice& d) { return d.id == id; });
+            if (it != active.end()) {
+                rows.push_back({*it, true});
+                return;
+            }
+            // Ticked but unplugged: keep it, so it isn't forgotten.
+            AudioDevice d;
+            if (Has(cycle, id) && m_app.LookupDevice(id, d)) rows.push_back({d, false});
+        };
+        for (const auto& row : m_rows[flow]) add(row.device.id);  // keep the order on screen
+        for (const auto& id : cycle) add(id);                     // the first time: ticked devices first
+        for (const auto& d : active) add(d.id);
+        m_rows[flow] = std::move(rows);
+    }
+}
+
+bool SettingsWindow::Apply(const std::function<void(Settings&)>& change, std::wstring* errorSlot) {
+    Settings s = m_app.GetSettings();
+    change(s);
+    std::wstring error;
+    const bool ok = m_app.ApplySettings(s, error);
+    if (errorSlot) *errorSlot = ok ? std::wstring() : error;
+    Invalidate();
+    return ok;
+}
+
+void SettingsWindow::ToggleDevice(int flow, int index) {
+    if (flow < 0 || flow > 1 || index < 0 || index >= static_cast<int>(m_rows[flow].size())) return;
+    const std::vector<DeviceRow> rows = m_rows[flow];
+    const std::wstring id = rows[static_cast<size_t>(index)].device.id;
+    Apply(
+        [&](Settings& s) {
+            auto& cycle = flow == 0 ? s.outputCycle : s.inputCycle;
+            const bool ticked = Has(cycle, id);
+            // The cycle follows the order on screen.
+            std::vector<std::wstring> next;
+            for (const auto& row : rows) {
+                const std::wstring& rid = row.device.id;
+                if (rid == id ? !ticked : Has(cycle, rid)) next.push_back(rid);
+            }
+            cycle = std::move(next);
+        },
+        nullptr);
+}
+
+void SettingsWindow::FlipToggle(int which) {
+    switch (which) {
+        case kToggleVoice:
+            Apply([](Settings& s) { s.voiceEnabled = !s.voiceEnabled; }, nullptr);
+            break;
+        case kToggleCalls:
+            Apply([](Settings& s) { s.switchCommunications = !s.switchCommunications; }, nullptr);
+            break;
+        case kToggleStartup: {
+            const bool want = !m_startupEnabled;
+            if (startup::SetEnabled(want)) {
+                m_startupEnabled = want;
+                m_startupError.clear();
+            } else {
+                m_startupError = L"Windows didn't allow this change.";
+            }
+            Invalidate();
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void SettingsWindow::SelectSegment(int which, int option) {
+    if (which == kSegmentSound) {
+        const SoundMode mode = option == 1 ? SoundMode::Speech : option == 2 ? SoundMode::Off : SoundMode::Chime;
+        Apply([&](Settings& s) { s.sound = mode; }, nullptr);
+        m_app.PreviewSound(mode);  // let the choice be heard
+    } else {
+        const OverlayMode mode = option == 1 ? OverlayMode::Top : option == 2 ? OverlayMode::Off : OverlayMode::Bottom;
+        Apply([&](Settings& s) { s.overlay = mode; }, nullptr);
+    }
+}
+
+void SettingsWindow::SetHotkey(int which, const Hotkey& key) {
+    Apply(
+        [&](Settings& s) {
+            Hotkey& slot = which == 0 ? s.holdHotkey : which == 1 ? s.outputHotkey : s.inputHotkey;
+            slot = key;
+        },
+        &m_shortcutError);
+}
+
+void SettingsWindow::Activate(const Target& target, bool fromKeyboard) {
+    switch (target.kind) {
+        case Kind::Device:
+            m_focus = target;
+            ToggleDevice(target.a, target.b);
+            break;
+        case Kind::Rename:
+            m_focus = {Kind::Device, target.a, target.b};
+            BeginEdit(target);
+            break;
+        case Kind::Hotkey:
+            m_focus = target;
+            if (m_recording == target.a)
+                StopRecording();
+            else
+                StartRecording(target.a);
+            break;
+        case Kind::Toggle:
+            m_focus = target;
+            FlipToggle(target.a);
+            break;
+        case Kind::Field:
+            m_focus = target;
+            BeginEdit(target);
+            break;
+        case Kind::Segment: {
+            m_focus = {Kind::Segment, target.a, 0};
+            const Settings& s = m_app.GetSettings();
+            const int current = target.a == kSegmentSound ? SoundIndex(s.sound) : PanelIndex(s.overlay);
+            SelectSegment(target.a, fromKeyboard ? (current + 1) % 3 : target.b);
+            break;
+        }
+        case Kind::Link:
+            m_focus = target;
+            ShellExecuteW(m_hwnd, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case Kind::WelcomeClose:
+            m_welcome = false;
+            Invalidate();
+            break;
+        default:
+            break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shortcut recording
+// ---------------------------------------------------------------------------
+
+void SettingsWindow::StartRecording(int which) {
+    FinishEdit(true);
+    if (m_recording == which) return;
+    StopRecording();
+    m_recording = which;
+    m_recordMods = 0;
+    m_recordHint.clear();
+    m_shortcutError.clear();
+    m_app.SuspendHotkeys();  // so the current shortcut can be typed here
+    SetFocus(m_hwnd);
+    Invalidate();
+}
+
+void SettingsWindow::StopRecording() {
+    if (m_recording < 0) return;
+    m_recording = -1;
+    m_recordMods = 0;
+    m_recordHint.clear();
+    m_app.ResumeHotkeys();
+    Invalidate();
+}
+
+void SettingsWindow::OnRecordKey(UINT vk) {
+    if (vk == VK_PROCESSKEY || vk == VK_PACKET) return;
+    const UINT mods = HeldModifiers();
+    if (Hotkey::IsModifierKey(vk)) {
+        m_recordMods = mods;
+        m_recordHint.clear();
+        Invalidate();
+        return;
+    }
+    if (mods == 0 && vk == VK_ESCAPE) {
+        StopRecording();
+        return;
+    }
+    if ((mods == 0 || mods == MOD_SHIFT) && vk == VK_TAB) {
+        StopRecording();
+        MoveFocus(mods == 0 ? 1 : -1);
+        return;
+    }
+    const int which = m_recording;
+    if (mods == 0 && (vk == VK_BACK || vk == VK_DELETE)) {
+        StopRecording();
+        SetHotkey(which, {});
+        return;
+    }
+    if (!Hotkey::IsAllowed(mods, vk)) {
+        m_recordHint = L"Add Ctrl, Alt or Win to that key.";
+        Invalidate();
+        return;
+    }
+    StopRecording();
+    SetHotkey(which, Hotkey{mods, vk});
+}
+
+// ---------------------------------------------------------------------------
+// Inline text editing
+// ---------------------------------------------------------------------------
+
+void SettingsWindow::BeginEdit(const Target& target) {
+    FinishEdit(true);
+    StopRecording();
+    const Settings& s = m_app.GetSettings();
+    std::wstring text;
+    int limit = 200;
+    if (target.kind == Kind::Field) {
+        text = util::Join(target.a == 0 ? s.outputWords : s.inputWords, L", ");
+    } else if (target.kind == Kind::Rename) {
+        if (target.a < 0 || target.a > 1 || target.b < 0 || target.b >= static_cast<int>(m_rows[target.a].size()))
+            return;
+        const AudioDevice& d = m_rows[target.a][static_cast<size_t>(target.b)].device;
+        auto nick = s.nicknames.find(d.id);
+        text = nick != s.nicknames.end() && !nick->second.empty()
+                   ? nick->second
+                   : m_app.DefaultDeviceName(d, target.a == 0 ? Flow::Output : Flow::Input);
+        limit = 60;
+    } else {
+        return;
+    }
+
+    if (!m_editFont || m_editFontDpi != m_dpi) {
+        if (m_editFont) DeleteObject(m_editFont);
+        LOGFONTW lf = {};
+        lf.lfHeight = -MulDiv(14, static_cast<int>(m_dpi), 96);
+        lf.lfWeight = FW_NORMAL;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        lf.lfQuality = CLEARTYPE_QUALITY;
+        wcscpy_s(lf.lfFaceName, gfx::UiFont());
+        m_editFont = CreateFontIndirectW(&lf);
+        // GDI may not know the variable font by that name; check what we got.
+        HDC dc = GetDC(m_hwnd);
+        HGDIOBJ old = SelectObject(dc, m_editFont);
+        wchar_t face[LF_FACESIZE] = {};
+        GetTextFaceW(dc, LF_FACESIZE, face);
+        SelectObject(dc, old);
+        ReleaseDC(m_hwnd, dc);
+        if (_wcsicmp(face, lf.lfFaceName) != 0) {
+            DeleteObject(m_editFont);
+            wcscpy_s(lf.lfFaceName, L"Segoe UI");
+            m_editFont = CreateFontIndirectW(&lf);
+        }
+        m_editFontDpi = m_dpi;
+    }
+
+    m_edit = CreateWindowExW(0, L"EDIT", text.c_str(), WS_CHILD | ES_AUTOHSCROLL, 0, 0, 0, 0, m_hwnd, nullptr,
+                             m_instance, nullptr);
+    if (!m_edit) return;
+    m_editTarget = target;
+    ++m_editGeneration;
+    SendMessageW(m_edit, WM_SETFONT, reinterpret_cast<WPARAM>(m_editFont), FALSE);
+    SendMessageW(m_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+    SendMessageW(m_edit, EM_LIMITTEXT, static_cast<WPARAM>(limit), 0);
+    SetWindowSubclass(m_edit, EditProc, kEditSubclassId, reinterpret_cast<DWORD_PTR>(this));
+
+    Build(nullptr);  // finds where the text goes
+    const Target row = target.kind == Kind::Rename ? Target{Kind::Device, target.a, target.b} : target;
+    if (const Hit* hit = FindHit(row)) EnsureVisible(hit->rect);
+    PositionEdit();
+    ShowWindow(m_edit, SW_SHOW);
+    SetFocus(m_edit);
+    SendMessageW(m_edit, EM_SETSEL, 0, -1);
+    Invalidate();
+}
+
+void SettingsWindow::PositionEdit() {
+    if (!m_edit) return;
+    HDC dc = GetDC(m_edit);
+    HGDIOBJ old = SelectObject(dc, m_editFont);
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(m_edit, dc);
+
+    const float scale = Scale();
+    const int left = static_cast<int>(std::lround(m_editRect.left * scale));
+    const int right = static_cast<int>(std::lround(m_editRect.right * scale));
+    const int cy = static_cast<int>(std::lround(((m_editRect.top + m_editRect.bottom) / 2.0f - m_scroll) * scale));
+    const RECT want = {left, cy - tm.tmHeight / 2, left + std::max(1, right - left), cy - tm.tmHeight / 2 + tm.tmHeight};
+    RECT have = {};
+    GetWindowRect(m_edit, &have);
+    MapWindowPoints(nullptr, m_hwnd, reinterpret_cast<POINT*>(&have), 2);
+    if (EqualRect(&want, &have)) return;
+    SetWindowPos(m_edit, nullptr, want.left, want.top, want.right - want.left, want.bottom - want.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void SettingsWindow::PostEndEdit(EndEdit how) {
+    if (m_hwnd) PostMessageW(m_hwnd, kMsgEndEdit, static_cast<WPARAM>(how), static_cast<LPARAM>(m_editGeneration));
+}
+
+void SettingsWindow::FinishEdit(bool commit) {
+    if (!m_edit) return;
+    const std::wstring text = WindowText(m_edit);
+    HWND edit = m_edit;
+    const Target target = m_editTarget;
+    m_edit = nullptr;
+    m_editTarget = {};
+    if (GetFocus() == edit && !m_closing) SetFocus(m_hwnd);
+    DestroyWindow(edit);
+
+    if (commit && target.kind == Kind::Field) {
+        const auto words = ParseWords(text);
+        Apply(
+            [&](Settings& s) {
+                auto& list = target.a == 0 ? s.outputWords : s.inputWords;
+                if (!words.empty())
+                    list = words;
+                else
+                    list = target.a == 0 ? Settings::DefaultOutputWords() : Settings::DefaultInputWords();
+            },
+            nullptr);
+    } else if (commit && target.kind == Kind::Rename && target.a >= 0 && target.a <= 1 && target.b >= 0 &&
+               target.b < static_cast<int>(m_rows[target.a].size())) {
+        const AudioDevice& d = m_rows[target.a][static_cast<size_t>(target.b)].device;
+        const std::wstring id = d.id;
+        const std::wstring defaultName = m_app.DefaultDeviceName(d, target.a == 0 ? Flow::Output : Flow::Input);
+        const std::wstring nickname = util::Trim(text);
+        Apply(
+            [&](Settings& s) {
+                if (nickname.empty() || nickname == defaultName)
+                    s.nicknames.erase(id);
+                else
+                    s.nicknames[id] = nickname;
+            },
+            nullptr);
+    }
+    Invalidate();
+}
+
+LRESULT CALLBACK SettingsWindow::EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+    auto* self = reinterpret_cast<SettingsWindow*>(ref);
+    switch (msg) {
+        case WM_KEYDOWN:
+            if (wp == VK_RETURN) {
+                self->PostEndEdit(kEndCommit);
+                return 0;
+            }
+            if (wp == VK_ESCAPE) {
+                self->PostEndEdit(kEndCancel);
+                return 0;
+            }
+            if (wp == VK_TAB) {
+                self->PostEndEdit((GetKeyState(VK_SHIFT) & 0x8000) ? kEndCommitPrev : kEndCommitNext);
+                return 0;
+            }
+            break;
+        case WM_CHAR:
+            if (wp == L'\r' || wp == L'\t' || wp == 0x1B) return 0;  // no beep
+            break;
+        case WM_KILLFOCUS:
+            self->PostEndEdit(kEndCommit);
+            break;
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(hwnd, EditProc, kEditSubclassId);
+            break;
+        default:
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------------
+// Layout and drawing
+// ---------------------------------------------------------------------------
+
+void SettingsWindow::Build(ID2D1RenderTarget* rt) {
+    m_hits.clear();
+    const Settings& s = m_app.GetSettings();
+    const float width = m_clientW / Scale();
+    const float left = kPage;
+    const float right = width - kPage;
+    float y = kTopPad;
+
+    if (m_welcome) y = BuildWelcome(rt, left, right, y);
+
+    // Devices
+    y = Header(rt, L"Playback", left, y);
+    y = BuildDevices(rt, 0, left, right, y);
+    y = Header(rt, L"Microphone", left, y);
+    y = BuildDevices(rt, 1, left, right, y);
+    y = Caption(rt, L"“Switch” goes through the ticked devices, or all of them if none are ticked.", m_c.text2, left,
+                right, y);
+
+    // Shortcuts
+    y = Header(rt, L"Shortcuts", left, y);
+    {
+        const std::vector<float> heights = {kRowTallH, kRowH, kRowH};
+        const wchar_t* titles[] = {L"Show panel and listen", L"Switch playback", L"Switch microphone"};
+        float h = 0;
+        for (float v : heights) h += v;
+        Card(rt, D2D1::RectF(left, y, right, y + h), heights);
+        float top = y;
+        for (int i = 0; i < 3; ++i) {
+            const D2D1_RECT_F row = D2D1::RectF(left, top, right, top + heights[static_cast<size_t>(i)]);
+            const float cy = (row.top + row.bottom) / 2;
+            HotkeyControl(rt, i, right - kInset, cy);
+            const Hit& control = m_hits.back();
+            RowLabel(rt, D2D1::RectF(row.left, row.top, control.rect.left - 12, row.bottom), titles[i],
+                     i == 0 ? L"Hold to talk, or tap to listen for 5 seconds" : L"", m_c.text2, true);
+            top = row.bottom;
+        }
+        y += h;
+        // A failed change first, then a shortcut another app has taken.
+        const std::wstring& error = !m_shortcutError.empty() ? m_shortcutError : m_app.HotkeyError();
+        if (m_recording >= 0)
+            y = Caption(rt,
+                        m_recordHint.empty() ? L"Press the keys you want. Backspace removes it, Esc cancels."
+                                             : m_recordHint,
+                        m_c.text2, left, right, y);
+        else if (!error.empty())
+            y = Caption(rt, error, m_c.error, left, right, y);
+    }
+
+    // Voice
+    y = Header(rt, L"Voice", left, y);
+    {
+        const std::wstring error = s.voiceEnabled ? m_app.VoiceError() : std::wstring();
+        const std::vector<float> heights = {kRowTallH, kRowH, kRowH};
+        float h = 0;
+        for (float v : heights) h += v;
+        Card(rt, D2D1::RectF(left, y, right, y + h), heights);
+
+        D2D1_RECT_F row = D2D1::RectF(left, y, right, y + heights[0]);
+        ToggleControl(rt, kToggleVoice, s.voiceEnabled, right - kInset, (row.top + row.bottom) / 2);
+        RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom), L"Voice commands",
+                 error.empty() ? L"Works offline, with Windows speech recognition" : error,
+                 error.empty() ? m_c.text2 : m_c.error, true);
+
+        const wchar_t* titles[] = {L"Words for playback", L"Words for microphone"};
+        for (int i = 0; i < 2; ++i) {
+            row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[static_cast<size_t>(i + 1)]);
+            FieldControl(rt, i, util::Join(i == 0 ? s.outputWords : s.inputWords, L", "), s.voiceEnabled,
+                         right - kInset, (row.top + row.bottom) / 2);
+            RowLabel(rt, D2D1::RectF(row.left, row.top, right - kInset - kFieldW - 12, row.bottom), titles[i], L"",
+                     m_c.text2, s.voiceEnabled);
+        }
+        y += h;
+    }
+
+    // General
+    y = Header(rt, L"General", left, y);
+    {
+        const std::vector<float> heights = {kRowH, kRowH, kRowTallH, kRowH};
+        float h = 0;
+        for (float v : heights) h += v;
+        Card(rt, D2D1::RectF(left, y, right, y + h), heights);
+
+        D2D1_RECT_F row = D2D1::RectF(left, y, right, y + heights[0]);
+        SegmentControl(rt, kSegmentSound, {L"Chime", L"Say name", L"None"}, SoundIndex(s.sound), right - kInset,
+                       (row.top + row.bottom) / 2);
+        RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), L"Sound", L"", m_c.text2, true);
+
+        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[1]);
+        SegmentControl(rt, kSegmentPanel, {L"Bottom", L"Top", L"Off"}, PanelIndex(s.overlay), right - kInset,
+                       (row.top + row.bottom) / 2);
+        RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), L"Panel", L"", m_c.text2, true);
+
+        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[2]);
+        ToggleControl(rt, kToggleCalls, s.switchCommunications, right - kInset, (row.top + row.bottom) / 2);
+        RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom), L"Switch calls too",
+                 L"Also change the device apps use for calls", m_c.text2, true);
+
+        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[3]);
+        ToggleControl(rt, kToggleStartup, m_startupEnabled, right - kInset, (row.top + row.bottom) / 2);
+        RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom), L"Start with Windows",
+                 L"", m_c.text2, true);
+        y += h;
+        if (!m_startupError.empty()) y = Caption(rt, m_startupError, m_c.error, left, right, y);
+    }
+
+    // Footer: version, and a way to the Windows sound settings.
+    y += 12;
+    Text(rt, L"AudioSwitch " AUDIOSWITCH_VERSION_WSTR, m_caption.Get(), D2D1::RectF(left + 2, y, left + 200, y + 20),
+         m_c.text3);
+    const std::wstring link = L"Windows sound settings";
+    const float linkW = TextWidth(m_caption.Get(), link);
+    const D2D1_RECT_F linkRect = D2D1::RectF(right - linkW - 2, y, right - 2, y + 20);
+    const Target linkTarget{Kind::Link, 0, 0};
+    AddHit(linkTarget, linkRect, true);
+    Text(rt, link, m_caption.Get(), linkRect, m_c.accentText);
+    if (rt && m_hot == linkTarget) Fill(rt, D2D1::RectF(linkRect.left, y + 16, linkRect.right, y + 17), 0, m_c.accentText);
+    FocusRing(rt, linkTarget, linkRect, 2.0f);
+    y += 20 + 16;
+
+    m_contentHeight = y;
+}
+
+float SettingsWindow::BuildWelcome(ID2D1RenderTarget* rt, float left, float right, float y) {
+    y += 12;
+    const Hotkey& hold = m_app.GetSettings().holdHotkey;
+    std::wstring message = L"Tick the devices you switch between. ";
+    message += hold.IsSet() ? L"Then hold " + hold.ToDisplay() + L" and say “switch”."
+                            : std::wstring(L"Then switch from the tray icon.");
+    const float textLeft = left + 48;
+    const float textRight = right - 48;
+    ComPtr<IDWriteTextLayout> layout;
+    float textH = 18.0f;
+    if (SUCCEEDED(gfx::DWrite()->CreateTextLayout(message.c_str(), static_cast<UINT32>(message.size()), m_wrap.Get(),
+                                                  textRight - textLeft, 200.0f, &layout))) {
+        DWRITE_TEXT_METRICS m = {};
+        layout->GetMetrics(&m);
+        textH = m.height;
+    }
+    const float h = 14 + 20 + 2 + textH + 14;
+    const D2D1_RECT_F box = D2D1::RectF(left, y, right, y + h);
+    const D2D1_RECT_F close = D2D1::RectF(right - 40, y + 8, right - 8, y + 40);
+    AddHit({Kind::WelcomeClose, 0, 0}, close, false);
+    if (rt) {
+        Fill(rt, box, kCardRadius, m_c.card);
+        Fill(rt, box, kCardRadius, WithAlpha(m_c.accent, 0.10f));
+        Stroke(rt, box, kCardRadius, m_c.cardStroke);
+        Text(rt, std::wstring(1, glyph::Info), m_glyph.Get(), D2D1::RectF(left + 14, y + 14, left + 34, y + 34),
+             m_c.accent);
+        Text(rt, L"Welcome to AudioSwitch", m_bodyStrong.Get(), D2D1::RectF(textLeft, y + 14, textRight, y + 34),
+             m_c.text);
+        if (layout) {
+            m_brush->SetColor(m_c.text);
+            rt->DrawTextLayout(D2D1::Point2F(textLeft, y + 36), layout.Get(), m_brush.Get());
+        }
+        const bool hot = m_hot.kind == Kind::WelcomeClose;
+        if (hot) Fill(rt, close, kRadius, m_c.subtleHover);
+        Text(rt, L"\xE711", m_glyphSmall.Get(), close, hot ? m_c.text : m_c.text2);
+    }
+    return y + h + 4;
+}
+
+float SettingsWindow::BuildDevices(ID2D1RenderTarget* rt, int flow, float left, float right, float y) {
+    const auto& rows = m_rows[flow];
+    const float h = kListPad * 2 + static_cast<float>(std::max<size_t>(rows.size(), 1)) * kDeviceRowH;
+    Card(rt, D2D1::RectF(left, y, right, y + h), {});
+    if (rows.empty()) {
+        Text(rt, flow == 0 ? L"No playback devices found" : L"No microphones found", m_body.Get(),
+             D2D1::RectF(left + kInset, y + kListPad, right - kInset, y + kListPad + kDeviceRowH), m_c.text3);
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const float top = y + kListPad + static_cast<float>(i) * kDeviceRowH;
+        BuildDeviceRow(rt, flow, static_cast<int>(i), D2D1::RectF(left + kListPad, top, right - kListPad, top + kDeviceRowH));
+    }
+    return y + h;
+}
+
+void SettingsWindow::BuildDeviceRow(ID2D1RenderTarget* rt, int flow, int index, D2D1_RECT_F rect) {
+    const DeviceRow& row = m_rows[flow][static_cast<size_t>(index)];
+    const Settings& s = m_app.GetSettings();
+    const Flow f = flow == 0 ? Flow::Output : Flow::Input;
+    const Target target{Kind::Device, flow, index};
+    const Target rename{Kind::Rename, flow, index};
+    const bool renaming = m_edit && m_editTarget == rename;
+    const bool hot = (IsHot(Kind::Device, flow, index) || IsHot(Kind::Rename, flow, index)) && !renaming;
+    const bool focused = IsFocused(target) && m_keyboardCues;
+    const float cy = (rect.top + rect.bottom) / 2;
+
+    AddHit(target, rect, true);
+    const D2D1_RECT_F pencil = D2D1::RectF(rect.right - 38, cy - 14, rect.right - 8, cy + 14);
+    const bool showPencil = hot || focused;
+    if (showPencil) AddHit(rename, pencil, false);  // after the row, so it wins the hit test
+
+    // Name, and what else identifies the device.
+    const std::wstring defaultName = m_app.DefaultDeviceName(row.device, f);
+    auto nick = s.nicknames.find(row.device.id);
+    const bool hasNickname = nick != s.nicknames.end() && !nick->second.empty();
+    const std::wstring name = hasNickname ? nick->second : defaultName;
+    std::wstring detail;
+    if (!row.connected)
+        detail = L"Not connected";
+    else if (hasNickname)
+        detail = defaultName;
+    else if (defaultName == row.device.name)
+        detail = CleanAdapterName(row.device.adapter);
+    else if (defaultName != row.device.fullName)
+        detail = row.device.name;  // named by its hardware, so show what Windows calls it
+    if (util::EqualsNoCase(detail, name)) detail.clear();
+
+    float textRight = rect.right - 46;
+    const float nameLeft = rect.left + kNameLeft;
+    const bool current = row.connected && row.device.id == m_app.DefaultId(f);
+    if (current) {
+        const float w = TextWidth(m_caption.Get(), L"Current");
+        Text(rt, L"Current", m_caption.Get(), D2D1::RectF(textRight - w, cy - 9, textRight + 1, cy + 9), m_c.accentText);
+        textRight -= w + 12;
+    }
+    if (renaming) m_editRect = D2D1::RectF(nameLeft, cy - 14, textRight - 8, cy + 14);
+    if (!rt) return;
+
+    if (hot || m_pressed == target) Fill(rt, rect, kRadius, m_pressed == target ? m_c.subtlePressed : m_c.subtleHover);
+    const bool ticked = Has(flow == 0 ? s.outputCycle : s.inputCycle, row.device.id);
+    Checkbox(rt, D2D1::RectF(rect.left + 12, cy - 10, rect.left + 32, cy + 10), ticked, hot);
+    Text(rt, std::wstring(1, App::DeviceGlyph(row.device, f)), m_glyph.Get(),
+         D2D1::RectF(rect.left + 42, cy - 10, rect.left + 62, cy + 10), row.connected ? m_c.text2 : m_c.textDisabled);
+
+    if (renaming) {
+        const D2D1_RECT_F box = D2D1::RectF(nameLeft - 8, cy - 15, textRight, cy + 15);
+        Fill(rt, box, kRadius, m_c.field);
+        Stroke(rt, box, kRadius, m_c.controlStroke);
+        Fill(rt, D2D1::RectF(box.left + 1, box.bottom - 2, box.right - 1, box.bottom), 0, m_c.accent);
+    } else {
+        const float nameW = std::min(TextWidth(m_body.Get(), name), textRight - nameLeft);
+        Text(rt, name, m_body.Get(), D2D1::RectF(nameLeft, cy - 10, nameLeft + nameW + 2, cy + 10),
+             row.connected ? m_c.text : m_c.text2);
+        const float detailLeft = nameLeft + nameW + 8;
+        if (!detail.empty() && textRight - detailLeft > 40)
+            Text(rt, detail, m_caption.Get(), D2D1::RectF(detailLeft, cy - 9, textRight, cy + 9), m_c.text3);
+    }
+
+    if (showPencil) {
+        const bool pencilHot = IsHot(Kind::Rename, flow, index);
+        if (pencilHot) Fill(rt, pencil, kRadius, m_pressed == rename ? m_c.subtlePressed : m_c.subtleHover);
+        Text(rt, std::wstring(1, glyph::Edit), m_glyphSmall.Get(), pencil, pencilHot ? m_c.text : m_c.text2);
+    }
+    FocusRing(rt, target, rect, kRadius);
+}
+
+float SettingsWindow::Header(ID2D1RenderTarget* rt, const wchar_t* text, float left, float y) {
+    Text(rt, text, m_bodyStrong.Get(), D2D1::RectF(left + 2, y + 16, left + 400, y + 36), m_c.text);
+    return y + kHeaderH;
+}
+
+float SettingsWindow::Caption(ID2D1RenderTarget* rt, const std::wstring& text, D2D1_COLOR_F color, float left,
+                              float right, float y) {
+    Text(rt, text, m_caption.Get(), D2D1::RectF(left + 2, y + 6, right, y + 24), color);
+    return y + 26;
+}
+
+void SettingsWindow::Card(ID2D1RenderTarget* rt, D2D1_RECT_F rect, const std::vector<float>& rowHeights) {
+    if (!rt) return;
+    Fill(rt, rect, kCardRadius, m_c.card);
+    Stroke(rt, rect, kCardRadius, m_c.cardStroke);
+    float y = rect.top;
+    for (size_t i = 0; i + 1 < rowHeights.size(); ++i) {
+        y += rowHeights[i];
+        Fill(rt, D2D1::RectF(rect.left + 1, y - 0.5f, rect.right - 1, y + 0.5f), 0, m_c.divider);
+    }
+}
+
+void SettingsWindow::RowLabel(ID2D1RenderTarget* rt, D2D1_RECT_F row, const wchar_t* title,
+                              const std::wstring& description, D2D1_COLOR_F descriptionColor, bool enabled) {
+    if (!rt) return;
+    const float x = row.left + kInset;
+    const float cy = (row.top + row.bottom) / 2;
+    const D2D1_COLOR_F titleColor = enabled ? m_c.text : m_c.textDisabled;
+    if (description.empty()) {
+        Text(rt, title, m_body.Get(), D2D1::RectF(x, cy - 10, row.right, cy + 10), titleColor);
+    } else {
+        Text(rt, title, m_body.Get(), D2D1::RectF(x, cy - 19, row.right, cy + 1), titleColor);
+        Text(rt, description, m_caption.Get(), D2D1::RectF(x, cy + 1, row.right, cy + 19),
+             enabled ? descriptionColor : m_c.textDisabled);
+    }
+}
+
+void SettingsWindow::HotkeyControl(ID2D1RenderTarget* rt, int which, float right, float cy) {
+    const Settings& s = m_app.GetSettings();
+    const Hotkey& key = which == 0 ? s.holdHotkey : which == 1 ? s.outputHotkey : s.inputHotkey;
+    const bool recording = m_recording == which;
+
+    std::vector<std::wstring> keys;
+    std::wstring placeholder;
+    if (recording) {
+        keys = Hotkey::ModifierNames(m_recordMods);
+        if (keys.empty())
+            placeholder = L"Press keys";
+        else
+            keys.push_back(L"…");
+    } else if (key.IsSet()) {
+        keys = key.DisplayParts();
+    } else {
+        placeholder = L"Not set";
+    }
+
+    constexpr float capH = 26.0f, gap = 4.0f, pad = 5.0f;
+    std::vector<float> widths;
+    float contentW = 0;
+    for (const auto& k : keys) {
+        widths.push_back(std::max(28.0f, TextWidth(m_keycap.Get(), k) + 16.0f));
+        contentW += widths.back();
+    }
+    if (!keys.empty()) contentW += gap * static_cast<float>(keys.size() - 1);
+    if (!placeholder.empty()) contentW = TextWidth(m_body.Get(), placeholder) + 16.0f;
+    const float w = std::max(contentW + pad * 2, 104.0f);
+    const D2D1_RECT_F box = D2D1::RectF(right - w, cy - 18, right, cy + 18);
+    const Target target{Kind::Hotkey, which, 0};
+    AddHit(target, box, true);
+    if (!rt) return;
+
+    const bool hot = m_hot == target;
+    if (recording) {
+        Fill(rt, box, kRadius, m_c.field);
+        Stroke(rt, box, kRadius, m_c.accent, 1.5f);
+    } else if (!placeholder.empty()) {
+        Fill(rt, box, kRadius, m_pressed == target ? m_c.controlPressed : hot ? m_c.controlHover : m_c.control);
+        Stroke(rt, box, kRadius, m_c.controlStroke);
+    } else if (hot) {
+        Fill(rt, box, kRadius, m_pressed == target ? m_c.subtlePressed : m_c.subtleHover);
+    }
+
+    if (!placeholder.empty()) {
+        Text(rt, placeholder, m_center.Get(), box, m_c.text2);
+    } else {
+        float x = box.right - pad - contentW;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const D2D1_RECT_F cap = D2D1::RectF(x, cy - capH / 2, x + widths[i], cy + capH / 2);
+            Fill(rt, cap, kRadius, m_c.selected);
+            Stroke(rt, cap, kRadius, m_c.controlStroke);
+            Text(rt, keys[i], m_keycap.Get(), cap, m_c.text);
+            x += widths[i] + gap;
+        }
+    }
+    FocusRing(rt, target, box, kRadius);
+}
+
+void SettingsWindow::ToggleControl(ID2D1RenderTarget* rt, int which, bool on, float right, float cy) {
+    const D2D1_RECT_F track = D2D1::RectF(right - 40, cy - 10, right, cy + 10);
+    const float labelW = std::max(TextWidth(m_body.Get(), L"On"), TextWidth(m_body.Get(), L"Off"));
+    const D2D1_RECT_F label = D2D1::RectF(track.left - 12 - labelW, cy - 10, track.left - 10, cy + 10);
+    const Target target{Kind::Toggle, which, 0};
+    AddHit(target, D2D1::RectF(label.left - 4, cy - 16, right + 4, cy + 16), true);
+    if (!rt) return;
+
+    const bool hot = m_hot == target;
+    Text(rt, on ? L"On" : L"Off", m_body.Get(), label, m_c.text);
+    const float knob = hot ? 7.0f : 6.0f;
+    if (on) {
+        Fill(rt, track, 10, hot ? m_c.accentHover : m_c.accent);
+        m_brush->SetColor(m_c.onAccent);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(track.right - 10, cy), knob, knob), m_brush.Get());
+    } else {
+        Fill(rt, track, 10, m_c.controlAlt);
+        if (hot) Fill(rt, track, 10, m_c.subtleHover);
+        Stroke(rt, track, 10, m_c.controlStrong);
+        m_brush->SetColor(m_c.text2);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(track.left + 10, cy), knob, knob), m_brush.Get());
+    }
+    FocusRing(rt, target, track, 10);
+}
+
+void SettingsWindow::FieldControl(ID2D1RenderTarget* rt, int which, const std::wstring& text, bool enabled,
+                                  float right, float cy) {
+    const D2D1_RECT_F box = D2D1::RectF(right - kFieldW, cy - 16, right, cy + 16);
+    const D2D1_RECT_F textRect = D2D1::RectF(box.left + 11, box.top, box.right - 11, box.bottom);
+    const Target target{Kind::Field, which, 0};
+    const bool editing = m_edit && m_editTarget == target;
+    if (enabled) AddHit(target, box, true);
+    if (editing) m_editRect = textRect;
+    if (!rt) return;
+
+    if (editing) {
+        Fill(rt, box, kRadius, m_c.field);
+        Stroke(rt, box, kRadius, m_c.controlStroke);
+        Fill(rt, D2D1::RectF(box.left + 1, box.bottom - 2, box.right - 1, box.bottom), 0, m_c.accent);
+        return;  // the edit control draws the text
+    }
+    const bool hot = enabled && m_hot == target;
+    Fill(rt, box, kRadius, !enabled ? m_c.controlAlt : hot ? m_c.controlHover : m_c.control);
+    Stroke(rt, box, kRadius, m_c.controlStroke);
+    if (enabled)
+        Fill(rt, D2D1::RectF(box.left + kRadius, box.bottom - 1, box.right - kRadius, box.bottom), 0,
+             WithAlpha(m_c.controlStrong, 0.7f));
+    Text(rt, text, m_body.Get(), textRect, enabled ? m_c.text : m_c.textDisabled);
+    FocusRing(rt, target, box, kRadius);
+}
+
+void SettingsWindow::SegmentControl(ID2D1RenderTarget* rt, int which, const std::vector<const wchar_t*>& labels,
+                                    int selected, float right, float cy) {
+    float optionW = 68.0f;
+    for (const wchar_t* l : labels) optionW = std::max(optionW, TextWidth(m_center.Get(), l) + 28.0f);
+    const float total = optionW * static_cast<float>(labels.size()) + 4.0f;
+    const D2D1_RECT_F track = D2D1::RectF(right - total, cy - 16, right, cy + 16);
+    if (rt) {
+        Fill(rt, track, kRadius + 1, m_c.controlAlt);
+        Stroke(rt, track, kRadius + 1, m_c.controlStroke);
+    }
+    for (size_t i = 0; i < labels.size(); ++i) {
+        const float x = track.left + 2 + optionW * static_cast<float>(i);
+        const D2D1_RECT_F option = D2D1::RectF(x, track.top + 2, x + optionW, track.bottom - 2);
+        const Target target{Kind::Segment, which, static_cast<int>(i)};
+        AddHit(target, option, i == 0);  // one tab stop; arrow keys move within
+        if (!rt) continue;
+        const bool isSelected = static_cast<int>(i) == selected;
+        if (isSelected) {
+            Fill(rt, option, kRadius, m_c.selected);
+            Stroke(rt, option, kRadius, m_c.controlStroke);
+        } else if (m_hot == target) {
+            Fill(rt, option, kRadius, m_pressed == target ? m_c.subtlePressed : m_c.subtleHover);
+        }
+        Text(rt, labels[i], m_center.Get(), option, isSelected ? m_c.text : m_c.text2);
+    }
+    FocusRing(rt, {Kind::Segment, which, 0}, track, kRadius + 1);
+}
+
+void SettingsWindow::Checkbox(ID2D1RenderTarget* rt, D2D1_RECT_F rect, bool checked, bool hot) {
+    if (checked) {
+        Fill(rt, rect, kRadius, hot ? m_c.accentHover : m_c.accent);
+        Text(rt, std::wstring(1, glyph::Check), m_glyphSmall.Get(), rect, m_c.onAccent);
+    } else {
+        Fill(rt, rect, kRadius, m_c.controlAlt);
+        if (hot) Fill(rt, rect, kRadius, m_c.subtleHover);
+        Stroke(rt, rect, kRadius, m_c.controlStrong);
+    }
+}
+
+void SettingsWindow::FocusRing(ID2D1RenderTarget* rt, const Target& target, D2D1_RECT_F rect, float radius) {
+    if (!rt || !m_keyboardCues || m_edit || m_recording >= 0 || GetFocus() != m_hwnd || !IsFocused(target)) return;
+    Stroke(rt, Inflate(rect, 3.0f), radius + 3.0f, m_c.focus, 2.0f);
+}
+
+void SettingsWindow::AddHit(const Target& target, D2D1_RECT_F rect, bool focusable) {
+    m_hits.push_back({target, rect, focusable});
+}
+
+void SettingsWindow::Text(ID2D1RenderTarget* rt, const std::wstring& text, IDWriteTextFormat* format,
+                          D2D1_RECT_F rect, D2D1_COLOR_F color) {
+    if (!rt || text.empty() || !format) return;
+    m_brush->SetColor(color);
+    rt->DrawText(text.c_str(), static_cast<UINT32>(text.size()), format, rect, m_brush.Get());
+}
+
+float SettingsWindow::TextWidth(IDWriteTextFormat* format, const std::wstring& text) const {
+    if (text.empty() || !format || !gfx::DWrite()) return 0.0f;
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(gfx::DWrite()->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format, 4096.0f,
+                                                100.0f, &layout)))
+        return 0.0f;
+    DWRITE_TEXT_METRICS m = {};
+    layout->GetMetrics(&m);
+    return std::ceil(m.widthIncludingTrailingWhitespace);
+}
+
+void SettingsWindow::Fill(ID2D1RenderTarget* rt, D2D1_RECT_F rect, float radius, D2D1_COLOR_F color) {
+    if (!rt) return;
+    m_brush->SetColor(color);
+    if (radius > 0)
+        rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), m_brush.Get());
+    else
+        rt->FillRectangle(rect, m_brush.Get());
+}
+
+void SettingsWindow::Stroke(ID2D1RenderTarget* rt, D2D1_RECT_F rect, float radius, D2D1_COLOR_F color, float width) {
+    if (!rt) return;
+    m_brush->SetColor(color);
+    const float inset = width / 2;
+    const D2D1_RECT_F r = D2D1::RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(r, std::max(0.0f, radius - inset), std::max(0.0f, radius - inset)),
+                             m_brush.Get(), width);
+}
+
+// ---------------------------------------------------------------------------
+// Window
+// ---------------------------------------------------------------------------
+
+LRESULT CALLBACK SettingsWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        auto* self = reinterpret_cast<SettingsWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_hwnd = hwnd;
+    }
+    auto* self = reinterpret_cast<SettingsWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self && self->m_hwnd == hwnd) return self->HandleMessage(msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_PAINT:
+            Paint();
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SIZE:
+            m_clientW = LOWORD(lp);
+            m_clientH = HIWORD(lp);
+            ScrollTo(m_scroll);
+            Invalidate();
+            return 0;
+        case WM_GETMINMAXINFO: {
+            // Fixed width; any height.
+            const UINT dpi = GetDpiForWindow(m_hwnd);
+            RECT rc = {0, 0, static_cast<int>(std::lround(kWidth * dpi / 96.0f)),
+                       static_cast<int>(std::lround(kMinHeight * dpi / 96.0f))};
+            AdjustWindowRectExForDpi(&rc, kStyle, FALSE, 0, dpi);
+            auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
+            mm->ptMinTrackSize.x = mm->ptMaxTrackSize.x = rc.right - rc.left;
+            mm->ptMinTrackSize.y = rc.bottom - rc.top;
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            FinishEdit(true);  // the font size changes
+            m_dpi = HIWORD(wp);
+            const RECT* r = reinterpret_cast<const RECT*>(lp);
+            SetWindowPos(m_hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            Invalidate();
+            return 0;
+        }
+        case WM_SETTINGCHANGE:
+            if (lp && CompareStringOrdinal(reinterpret_cast<LPCWSTR>(lp), -1, L"ImmersiveColorSet", -1, TRUE) ==
+                          CSTR_EQUAL) {
+                LoadPalette();
+                ApplyWindowTheme();
+                Invalidate();
+            }
+            break;
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            LoadPalette();
+            Invalidate();
+            break;
+
+        case WM_MOUSEMOVE: {
+            if (!m_trackingMouse) {
+                TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, m_hwnd, 0};
+                TrackMouseEvent(&track);
+                m_trackingMouse = true;
+            }
+            if (m_draggingThumb) {
+                const float y = GET_Y_LPARAM(lp) / Scale();
+                const D2D1_RECT_F thumb = ThumbRect();
+                const float track = ViewHeight() - 8 - (thumb.bottom - thumb.top);
+                ScrollTo(m_dragStartScroll + (y - m_dragStartY) * MaxScroll() / std::max(1.0f, track));
+                return 0;
+            }
+            const Target hot = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (hot != m_hot) {
+                m_hot = hot;
+                Invalidate();
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            m_trackingMouse = false;
+            if (m_hot.kind != Kind::None) {
+                m_hot = {};
+                Invalidate();
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            m_keyboardCues = false;
+            const float x = GET_X_LPARAM(lp) / Scale();
+            const float y = GET_Y_LPARAM(lp) / Scale();
+            SetFocus(m_hwnd);  // ends a text edit
+            if (MaxScroll() > 0 && x >= m_clientW / Scale() - 12) {
+                StopRecording();
+                const D2D1_RECT_F thumb = ThumbRect();
+                if (y >= thumb.top && y < thumb.bottom) {
+                    m_draggingThumb = true;
+                    m_dragStartY = y;
+                    m_dragStartScroll = m_scroll;
+                    SetCapture(m_hwnd);
+                } else {
+                    ScrollTo(m_scroll + (y < thumb.top ? -1.0f : 1.0f) * ViewHeight() * 0.9f);
+                }
+                Invalidate();
+                return 0;
+            }
+            const Target target = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (m_recording >= 0 && !(target.kind == Kind::Hotkey && target.a == m_recording)) StopRecording();
+            m_pressed = target;
+            if (target.kind != Kind::None) SetCapture(m_hwnd);
+            Invalidate();
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (m_draggingThumb) {
+                m_draggingThumb = false;
+                ReleaseCapture();
+                Invalidate();
+                return 0;
+            }
+            const Target pressed = m_pressed;
+            m_pressed = {};
+            if (GetCapture() == m_hwnd) ReleaseCapture();
+            Invalidate();
+            if (pressed.kind != Kind::None && pressed == HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)))
+                Activate(pressed, false);
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            m_draggingThumb = false;
+            if (m_pressed.kind != Kind::None) {
+                m_pressed = {};
+                Invalidate();
+            }
+            return 0;
+        case WM_MOUSEWHEEL:
+            ScrollTo(m_scroll - GET_WHEEL_DELTA_WPARAM(wp) / static_cast<float>(WHEEL_DELTA) * kWheelStep);
+            UpdateHot();
+            return 0;
+        case WM_SETCURSOR:
+            // Not over the text box (it shows its own I-beam).
+            if (reinterpret_cast<HWND>(wp) == m_hwnd && LOWORD(lp) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, m_hot.kind == Kind::Link ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+            if (m_recording >= 0) {
+                // TranslateMessage has already queued this key's character:
+                // drop it, or Alt+Space would open the system menu and Alt+A beep.
+                MSG chr;
+                while (PeekMessageW(&chr, m_hwnd, WM_CHAR, WM_DEADCHAR, PM_REMOVE) ||
+                       PeekMessageW(&chr, m_hwnd, WM_SYSCHAR, WM_SYSDEADCHAR, PM_REMOVE)) {
+                }
+                OnRecordKey(static_cast<UINT>(wp));
+                return 0;
+            }
+            if (msg == WM_KEYDOWN && OnKey(static_cast<UINT>(wp))) return 0;
+            break;
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            if (m_recording >= 0) {
+                m_recordMods = HeldModifiers();
+                Invalidate();
+                return 0;
+            }
+            break;
+        case WM_CHAR:
+        case WM_SYSCHAR:
+        case WM_DEADCHAR:
+        case WM_SYSDEADCHAR:
+            if (m_recording >= 0) return 0;
+            break;
+
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) StopRecording();
+            Invalidate();
+            break;
+        case WM_SETFOCUS:
+            Invalidate();
+            break;
+        case WM_KILLFOCUS:
+            StopRecording();
+            Invalidate();
+            break;
+
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, ToColorRef(m_c.text, m_c.field));
+            SetBkColor(dc, ToColorRef(m_c.field));
+            return reinterpret_cast<LRESULT>(m_editBrush);
+        }
+        case kMsgEndEdit:
+            if (m_edit && static_cast<UINT>(lp) == m_editGeneration) {
+                FinishEdit(wp != kEndCancel);
+                if (wp == kEndCommitNext || wp == kEndCommitPrev) {
+                    m_keyboardCues = true;
+                    MoveFocus(wp == kEndCommitNext ? 1 : -1);
+                }
+            }
+            return 0;
+
+        case WM_CLOSE:
+            DestroyWindow(m_hwnd);
+            return 0;
+        case WM_DESTROY:
+            m_closing = true;
+            FinishEdit(true);
+            StopRecording();
+            return 0;
+        case WM_NCDESTROY:
+            m_hwnd = nullptr;
+            PostMessageW(m_notifyWnd, WM_APP_SETTINGS_CLOSED, 0, 0);
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(m_hwnd, msg, wp, lp);
+}
+
+bool SettingsWindow::OnKey(UINT vk) {
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    switch (vk) {
+        case VK_TAB:
+            MoveFocus(shift ? -1 : 1);
+            return true;
+        case VK_DOWN:
+            MoveFocus(1);
+            return true;
+        case VK_UP:
+            MoveFocus(-1);
+            return true;
+        case VK_LEFT:
+        case VK_RIGHT:
+            if (m_focus.kind == Kind::Segment) {
+                const Settings& s = m_app.GetSettings();
+                const int current = m_focus.a == kSegmentSound ? SoundIndex(s.sound) : PanelIndex(s.overlay);
+                const int next = std::clamp(current + (vk == VK_RIGHT ? 1 : -1), 0, 2);
+                if (next != current) SelectSegment(m_focus.a, next);
+                m_keyboardCues = true;
+                return true;
+            }
+            return false;
+        case VK_SPACE:
+        case VK_RETURN:
+            if (m_focus.kind != Kind::None) {
+                m_keyboardCues = true;
+                Activate(m_focus, true);
+            }
+            return true;
+        case VK_F2:
+            if (m_focus.kind == Kind::Device) BeginEdit({Kind::Rename, m_focus.a, m_focus.b});
+            return true;
+        case VK_PRIOR:
+            ScrollTo(m_scroll - ViewHeight() * 0.9f);
+            return true;
+        case VK_NEXT:
+            ScrollTo(m_scroll + ViewHeight() * 0.9f);
+            return true;
+        case VK_HOME:
+            ScrollTo(0);
+            return true;
+        case VK_END:
+            ScrollTo(MaxScroll());
+            return true;
+        case VK_ESCAPE:
+            PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
+            return true;
+        default:
+            return false;
+    }
+}
+
+void SettingsWindow::MoveFocus(int direction) {
+    Build(nullptr);
+    std::vector<const Hit*> stops;
+    for (const Hit& h : m_hits)
+        if (h.focusable) stops.push_back(&h);
+    if (stops.empty()) return;
+    const int n = static_cast<int>(stops.size());
+    int index = -1;
+    for (int i = 0; i < n; ++i)
+        if (IsFocused(stops[static_cast<size_t>(i)]->target)) index = i;
+    const int next = index < 0 ? (direction > 0 ? 0 : n - 1) : (index + direction + n) % n;
+    const Hit* stop = stops[static_cast<size_t>(next)];
+    m_focus = stop->target;
+    m_keyboardCues = true;
+    EnsureVisible(stop->rect);
+    Invalidate();
+}
+
+bool SettingsWindow::IsHot(Kind kind, int a, int b) const {
+    return m_hot.kind == kind && m_hot.a == a && m_hot.b == b;
+}
+
+bool SettingsWindow::IsFocused(const Target& target) const {
+    if (target.kind == Kind::Segment) return m_focus.kind == Kind::Segment && m_focus.a == target.a;
+    return m_focus == target;
+}
+
+SettingsWindow::Target SettingsWindow::HitTest(int x, int y) const {
+    const float dx = x / Scale();
+    const float dy = y / Scale() + m_scroll;
+    for (auto it = m_hits.rbegin(); it != m_hits.rend(); ++it)
+        if (Contains(it->rect, dx, dy)) return it->target;
+    return {};
+}
+
+const SettingsWindow::Hit* SettingsWindow::FindHit(const Target& target) const {
+    for (const Hit& h : m_hits)
+        if (h.target == target) return &h;
+    return nullptr;
+}
+
+void SettingsWindow::UpdateHot() {
+    POINT pt = {};
+    GetCursorPos(&pt);
+    ScreenToClient(m_hwnd, &pt);
+    RECT rc = {};
+    GetClientRect(m_hwnd, &rc);
+    const Target hot = PtInRect(&rc, pt) ? HitTest(pt.x, pt.y) : Target{};
+    if (hot != m_hot) {
+        m_hot = hot;
+        Invalidate();
+    }
+}
+
+float SettingsWindow::MaxScroll() const {
+    return std::max(0.0f, m_contentHeight - ViewHeight());
+}
+
+void SettingsWindow::ScrollTo(float y) {
+    // Whole pixels, so text stays crisp, and never past the end: rounding up
+    // past it would have every paint scroll back (and repaint) again.
+    const float scale = Scale();
+    const float maxPx = std::floor(MaxScroll() * scale);
+    const float next = std::clamp(std::round(y * scale), 0.0f, maxPx) / scale;
+    if (next != m_scroll) {
+        m_scroll = next;
+        Invalidate();
+    }
+    PositionEdit();
+}
+
+void SettingsWindow::EnsureVisible(const D2D1_RECT_F& rect) {
+    constexpr float margin = 12.0f;
+    if (rect.top - margin < m_scroll)
+        ScrollTo(rect.top - margin);
+    else if (rect.bottom + margin > m_scroll + ViewHeight())
+        ScrollTo(rect.bottom + margin - ViewHeight());
+}
+
+D2D1_RECT_F SettingsWindow::ThumbRect() const {
+    const float view = ViewHeight();
+    const float width = m_clientW / Scale();
+    const float thumbH = std::max(40.0f, view * view / std::max(view, m_contentHeight));
+    const float track = view - 8 - thumbH;
+    const float top = 4 + (MaxScroll() > 0 ? m_scroll / MaxScroll() * track : 0);
+    return D2D1::RectF(width - 8, top, width - 4, top + thumbH);
+}
+
+void SettingsWindow::Paint() {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(m_hwnd, &ps);
+    if (EnsureSurface()) {
+        RECT rc = {0, 0, m_dib.Width(), m_dib.Height()};
+        if (SUCCEEDED(m_target->BindDC(m_dib.Dc(), &rc))) {
+            ID2D1RenderTarget* rt = m_target.Get();
+            rt->SetDpi(static_cast<float>(m_dpi), static_cast<float>(m_dpi));
+            rt->BeginDraw();
+            rt->Clear(m_c.bg);
+            rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt->SetTransform(D2D1::Matrix3x2F::Translation(0, -m_scroll));
+            Build(rt);
+            PositionEdit();  // rows may have moved
+            rt->SetTransform(D2D1::Matrix3x2F::Identity());
+            if (MaxScroll() > 0) Fill(rt, ThumbRect(), 2, m_draggingThumb ? m_c.text2 : m_c.text3);
+            if (rt->EndDraw() == D2DERR_RECREATE_TARGET) {
+                m_brush.Reset();
+                m_target.Reset();
+            }
+            GdiFlush();
+            BitBlt(dc, 0, 0, m_dib.Width(), m_dib.Height(), m_dib.Dc(), 0, 0, SRCCOPY);
+        }
+    }
+    EndPaint(m_hwnd, &ps);
+    // The content may have become shorter (an error line went away).
+    if (m_scroll > MaxScroll() + 0.01f) ScrollTo(m_scroll);
+}
+
+bool SettingsWindow::EnsureSurface() {
+    if (m_clientW <= 0 || m_clientH <= 0) return false;
+    if (!m_dib.Matches(m_clientW, m_clientH) && !m_dib.Create(m_clientW, m_clientH)) return false;
+    if (!m_target) {
+        m_target = gfx::CreateDcTarget();
+        if (!m_target) return false;
+        m_brush.Reset();
+    }
+    if (!m_brush && FAILED(m_target->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0), &m_brush))) return false;
+    return true;
+}
+
+void SettingsWindow::LoadPalette() {
+    Palette& c = m_c;
+    c.light = gfx::AppsUseLightTheme();
+    if (c.light) {
+        c.bg = Rgb(0xF3F3F3);
+        c.card = White(0.70f);
+        c.cardStroke = Black(0.0578f);
+        c.divider = Black(0.0578f);
+        c.text = Black(0.894f);
+        c.text2 = Black(0.606f);
+        c.text3 = Black(0.447f);
+        c.textDisabled = Black(0.361f);
+        c.control = White(0.70f);
+        c.controlHover = Rgb(0xF9F9F9, 0.5f);
+        c.controlPressed = Rgb(0xF9F9F9, 0.3f);
+        c.controlStroke = Black(0.0803f);
+        c.controlStrong = Black(0.446f);
+        c.controlAlt = Black(0.0241f);
+        c.selected = White(1.0f);
+        c.subtleHover = Black(0.0373f);
+        c.subtlePressed = Black(0.0241f);
+        c.accent = gfx::AccentShade(4, Rgb(0x005FB8));
+        c.accentText = gfx::AccentShade(5, Rgb(0x003E92));
+        c.onAccent = White(1.0f);
+        c.error = Rgb(0xC42B1C);
+        c.focus = Black(0.894f);
+        c.field = Rgb(0xFFFFFF);
+    } else {
+        c.bg = Rgb(0x202020);
+        c.card = White(0.0512f);
+        c.cardStroke = Black(0.10f);
+        c.divider = Black(0.22f);
+        c.text = White(1.0f);
+        c.text2 = White(0.786f);
+        c.text3 = White(0.545f);
+        c.textDisabled = White(0.363f);
+        c.control = White(0.0605f);
+        c.controlHover = White(0.0837f);
+        c.controlPressed = White(0.0326f);
+        c.controlStroke = White(0.0698f);
+        c.controlStrong = White(0.545f);
+        c.controlAlt = Black(0.10f);
+        c.selected = White(0.0837f);
+        c.subtleHover = White(0.0605f);
+        c.subtlePressed = White(0.0419f);
+        c.accent = gfx::AccentShade(1, Rgb(0x60CDFF));
+        c.accentText = gfx::AccentShade(0, Rgb(0x99EBFF));
+        c.onAccent = Black(1.0f);
+        c.error = Rgb(0xFF99A4);
+        c.focus = White(1.0f);
+        c.field = Rgb(0x1F1F1F);
+    }
+    c.accentHover = WithAlpha(c.accent, 0.9f);
+    if (m_editBrush) DeleteObject(m_editBrush);
+    m_editBrush = CreateSolidBrush(ToColorRef(c.field));
+    if (m_edit) InvalidateRect(m_edit, nullptr, TRUE);  // WS_CLIPCHILDREN keeps it out of our repaint
+}
+
+void SettingsWindow::ApplyWindowTheme() {
+    if (!m_hwnd) return;
+    // Title bar to match: dark mode (Windows 10 2004+), and the same color as
+    // the window on Windows 11. Ignored where unsupported.
+    const BOOL dark = m_c.light ? FALSE : TRUE;
+    DwmSetWindowAttribute(m_hwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
+    const COLORREF caption = ToColorRef(m_c.bg);
+    DwmSetWindowAttribute(m_hwnd, kDwmCaptionColor, &caption, sizeof(caption));
+}
+
+void SettingsWindow::Invalidate() {
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}

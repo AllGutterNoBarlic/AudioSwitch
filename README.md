@@ -1,0 +1,128 @@
+# AudioSwitch
+
+Switch your Windows speakers, headphones and microphone with one shortcut and one word.
+
+Hold **Win + Shift + A**. A small panel shows what you're using right now and what's next. Say **"switch"** to change the playback device, or **"mic"** to change the microphone. You see the change and hear a short chime. Let go of the key and the panel fades out.
+
+AudioSwitch is a single small program with nothing to install. It sits in the notification area and uses no CPU and only a few MB of memory while you're not using it.
+
+## Features
+
+- **Hold to talk.** The microphone is open only while you hold the shortcut, plus a moment to finish a word. A quick tap instead listens for five seconds without holding.
+- **Visual and audible confirmation.** The panel appears on the screen you're working on and follows your Windows light/dark theme and accent color. You get a chime, the device name read aloud, or silence.
+- **Made for two devices.** Pick the two (or more) devices you switch between, and "switch" moves to the next one. If you pick none, it cycles through everything that's connected.
+- **Say a device by name.** Say the name shown in the panel, or a nickname you give a device, to switch straight to it. A headset's name switches its speaker and microphone together.
+- **Shortcuts without voice.** Optional keys switch playback or the microphone straight away, with no panel to hold open.
+- **Offline.** Speech is recognized by the engine built into Windows. Nothing is sent anywhere.
+- **Light.** Native C++ and Win32, no framework, no runtime, no background polling. The speech engine is loaded only when it's needed and released after 30 seconds.
+
+## Install
+
+1. Download `AudioSwitch-x64.zip` (or `AudioSwitch-ARM64.zip`) from [Releases](../../releases) and unzip `AudioSwitch.exe` wherever you like.
+2. Run it. Settings opens the first time so you can tick the devices you switch between.
+3. Leave **Start with Windows** on if you want it always ready.
+
+To make it portable, put an empty `settings.ini` next to `AudioSwitch.exe`; settings are then kept there instead of in `%APPDATA%\AudioSwitch`.
+
+Requires Windows 10 or 11 (x64 or ARM64).
+
+## Using it
+
+| Do this | What happens |
+| --- | --- |
+| Hold **Win + Shift + A** | The panel shows your playback device and microphone and starts listening |
+| ...and say **"switch"** | Playback moves to the next device |
+| ...and say **"mic"** | The microphone moves to the next device |
+| ...and say **"both"** | Both move |
+| ...and say a device name | That device becomes the default |
+| ...and say **"cancel"** | The panel closes |
+| ...and say **"settings"** | Settings opens |
+| Tap **Win + Shift + A** | Same, but it listens for 5 seconds without holding. Tap again to close it |
+| Click a row in the panel | Playback or the microphone moves to the next device. The gear opens Settings |
+| Click the tray icon | Pick a device directly, switch, turn voice on or off, open Settings |
+
+All the words can be changed in Settings. The defaults are:
+
+- Playback: *switch, swap, output, switch output*
+- Microphone: *microphone, mic, input, switch microphone, switch mic*
+- Both: *both, switch both*
+- Close: *cancel, never mind, close*
+
+When you switch the microphone, the panel keeps listening on the new one.
+
+## Settings
+
+Open Settings with the gear in the panel, from the tray menu, or with `AudioSwitch.exe --settings`. Every change applies as soon as you make it.
+
+- **Playback and Microphone.** Tick the devices to switch between. To give a device a nickname, hover it and click the pencil (or press F2). A nickname is also a voice command.
+- **Shortcuts.** Click a shortcut and press the keys you want. Backspace removes it and Esc cancels. A shortcut needs Ctrl, Alt or Win, except F1 to F24, Pause, Scroll Lock and Insert, which work alone.
+- **Voice.** Turn voice commands on or off, and change the words. Separate words with commas.
+- **Sound.** A chime, the device name read aloud, or nothing. You hear your choice as you pick it.
+- **Panel.** At the bottom or the top of the screen, or off.
+- **Switch calls too.** Also moves the device apps use for calls, so Teams, Discord and the like follow you. On by default.
+
+Settings follows your Windows light or dark mode and accent color, and works with the keyboard (Tab, arrow keys, Space).
+
+Settings are saved in `%APPDATA%\AudioSwitch\settings.ini`. It's a plain text file you can edit while AudioSwitch is closed.
+
+## Command line
+
+A second `AudioSwitch.exe` passes the command to the one that's already running, so these work from scripts, Stream Deck buttons or desktop shortcuts:
+
+| Option | Does |
+| --- | --- |
+| `--switch-output` | Switch to the next playback device |
+| `--switch-input` | Switch to the next microphone |
+| `--show` | Show the panel with the current devices |
+| `--settings` | Open Settings |
+| `--exit` | Close the running AudioSwitch |
+| `--log` | Write a log to `%TEMP%\AudioSwitch.log` |
+
+## Speech recognition
+
+AudioSwitch uses the offline speech recognizer that comes with Windows (the engine behind Windows Speech Recognition). It needs no account, no download and no internet connection. The default words are English; if your Windows speech language is another one, change the words in Settings.
+
+Microsoft has removed the Windows Speech Recognition app from recent versions of Windows 11 in favor of Voice Access. If the recognizer isn't available on your PC, the panel says so, and everything else still works: set the playback and microphone shortcuts in Settings, or use the tray menu.
+
+If recognition is unreliable, use words that sound different from each other, and keep the microphone you're switching away from connected until you've finished speaking.
+
+## Privacy
+
+- The microphone is open only while the panel is listening. The Windows microphone indicator in the taskbar shows only for that time.
+- Audio is processed on your PC by Windows and is never recorded or sent anywhere.
+- AudioSwitch makes no network connections.
+
+## Building
+
+You need Visual Studio 2022 (or the Build Tools) with the **Desktop development with C++** workload, and CMake 3.21 or later.
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release
+build\Release\AudioSwitchTests.exe
+```
+
+For ARM64, use `-A ARM64`. Tests that need the speech recognizer can be skipped with `AudioSwitchTests.exe --no-voice`.
+
+To run a build next to the copy you use every day, configure it with `-DAUDIOSWITCH_DEV_INSTANCE=ON`. It then has its own settings folder (`%APPDATA%\AudioSwitch Dev`), startup entry and instance lock. In such a build, setting the `AUDIOSWITCH_THEME` environment variable to `light` or `dark` overrides the Windows theme.
+
+The app icon is generated by `tools/make-icon.ps1`.
+
+### How it works
+
+| Part | File |
+| --- | --- |
+| Default device switching (the `IPolicyConfig` interface Windows itself uses) | `src/AudioDevices.cpp`, `src/PolicyConfig.h` |
+| Which device comes next | `src/DeviceCycle.cpp` |
+| Hold, tap and hands-free listening | `src/App.cpp` |
+| Speech recognition (SAPI, in-process, command grammar) | `src/Voice.cpp` |
+| The panel (Direct2D on a layered window) | `src/Overlay.cpp` |
+| The Settings window (drawn with Direct2D in the Windows 11 style) | `src/SettingsWindow.cpp` |
+| Chimes (synthesized in memory) and spoken names | `src/Feedback.cpp` |
+| Settings file and Start with Windows | `src/Settings.cpp` |
+
+`IPolicyConfig` is not a documented API, but it has been stable since Windows 7 and is what most audio switchers use.
+
+## License
+
+[MIT](LICENSE)
