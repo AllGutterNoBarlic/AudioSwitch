@@ -69,6 +69,8 @@ std::u32string WideToU32(std::wstring_view s) {
         if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.size() && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
             out += static_cast<char32_t>(0x10000 + ((c - 0xD800) << 10) + (s[i + 1] - 0xDC00));
             ++i;
+        } else if (c >= 0xD800 && c <= 0xDFFF) {
+            out += U'\xFFFD';  // half a pair: as Windows would show it (and NFKC still works)
         } else {
             out += static_cast<char32_t>(c);
         }
@@ -413,7 +415,8 @@ u32 Magnitudes(u32v s) {
         EachNumberEnd(t, i, [&](size_t e) {
             size_t p = e;
             while (p < t.size() && IsSpace(t[p])) ++p;
-            if (p < t.size() && Has(U"KMBT", t[p]) && Boundary(t, p + 1)) {
+            // Not K: in a device name "4K" is a resolution, said "four K".
+            if (p < t.size() && Has(U"MBT", t[p]) && Boundary(t, p + 1)) {
                 numberEnd = e;
                 letter = p;
                 return true;
@@ -422,7 +425,7 @@ u32 Magnitudes(u32v s) {
         });
         if (!numberEnd) return false;
         static const std::pair<char32_t, const char32_t*> kMag[] = {
-            {U'K', U"thousand"}, {U'M', U"million"}, {U'B', U"billion"}, {U'T', U"trillion"}};
+            {U'M', U"million"}, {U'B', U"billion"}, {U'T', U"trillion"}};
         for (const auto& [c, word] : kMag)
             if (t[letter] == c) rep = DecimalWords(t.substr(i, numberEnd - i)) + U" " + word;
         end = letter + 1;
@@ -441,7 +444,10 @@ u32 Units(u32v s) {
         {U"ms", U"milliseconds"}, {U"gb", U"gigabytes"},      {U"mb", U"megabytes"},
         {U"kb", U"kilobytes"},    {U"tb", U"terabytes"},      {U"hz", U"hertz"},
         {U"khz", U"kilohertz"},   {U"mhz", U"megahertz"},     {U"ghz", U"gigahertz"},
-        {U"kw", U"kilowatts"},    {U"mph", U"miles per hour"}, {U"kph", U"kilometres per hour"}};
+        {U"kw", U"kilowatts"},    {U"mph", U"miles per hour"}, {U"kph", U"kilometres per hour"},
+        {U"ch", U"channel"}};  // not in Kitten: "5.1ch" surround sound
+    // Units that are also words ("Line 2 In"): only in lower case.
+    static const u32v kLowerOnly[] = {U"in", U"l", U"mi", U"min", U"ms"};
     // The regex alternation lists units longest first (a stable sort by length).
     static const std::vector<std::pair<u32v, u32v>> sorted = [] {
         std::vector<std::pair<u32v, u32v>> v(std::begin(kUnits), std::end(kUnits));
@@ -462,7 +468,10 @@ u32 Units(u32v s) {
                 }
                 for (const auto& [unit, word] : sorted) {
                     if (p + unit.size() > t.size()) continue;
-                    if (Lower(t.substr(p, unit.size())) != unit) continue;
+                    const u32v written = t.substr(p, unit.size());
+                    if (Lower(written) != unit) continue;
+                    if (written != unit && std::find(std::begin(kLowerOnly), std::end(kLowerOnly), unit) != std::end(kLowerOnly))
+                        continue;
                     if (!Boundary(t, p + unit.size())) continue;
                     numberEnd = e;
                     unitWord = word;
@@ -531,7 +540,14 @@ u32 Numbers(u32v s) {
     }
     return Rewrite(t, [](u32v x, size_t i, size_t& end, u32& rep) {
         if (!IsDigit(x[i]) || !Boundary(x, i)) return false;
-        const size_t e = EachNumberEnd(x, i, [&](size_t e2) { return Boundary(x, e2); });
+        // Not in Kitten: a decimal run into a word ("7.1Surround") is still a
+        // decimal, not "seven. 1Surround".
+        auto glued = [&](size_t e2) {
+            return e2 < x.size() && IsLetter(x[e2]) && x.substr(i, e2 - i).find(U'.') != u32v::npos;
+        };
+        size_t e = EachNumberEnd(x, i, glued);
+        const bool spaceAfter = e != 0;
+        if (!e) e = EachNumberEnd(x, i, [&](size_t e2) { return Boundary(x, e2); });
         if (!e) return false;
         const u32v token = x.substr(i, e - i);
         long long n = 0;
@@ -539,6 +555,7 @@ u32 Numbers(u32v s) {
             rep = YearWords(n);
         else
             rep = DecimalWords(token);
+        if (spaceAfter) rep += U' ';
         end = e;
         return true;
     });

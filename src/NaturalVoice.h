@@ -123,9 +123,11 @@ private:
     std::wstring m_advice;  // what to do about it
 
     std::shared_ptr<Job> m_job;
+    std::shared_ptr<Job> m_stoppingJob;  // cancelled, and maybe still running
 
     std::vector<std::wstring> m_queue;  // phrases waiting for the helper
     std::set<std::wstring> m_pending;   // queued or being rendered
+    std::set<std::wstring> m_unsaved;   // rendered, but the clip couldn't be saved
     HANDLE m_helper = nullptr;
     HANDLE m_helperWait = nullptr;
     ULONGLONG m_helperStarted = 0;

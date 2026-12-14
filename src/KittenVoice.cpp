@@ -429,14 +429,16 @@ bool ReadStoredZipMember(std::string_view zip, std::string_view name, std::strin
 }
 
 std::vector<float> TrimChunk(std::vector<float> w, const std::vector<int64_t>& durations, bool keepStart) {
-    for (float& s : w) s = std::clamp(s, -1.0f, 1.0f);
+    for (float& s : w) s = std::isfinite(s) ? std::clamp(s, -1.0f, 1.0f) : 0.0f;
     if (!durations.empty()) {
         int64_t total = 0;
         for (int64_t d : durations) total += d;
         const size_t spf = static_cast<size_t>(
             std::max(1.0, std::nearbyint(static_cast<double>(w.size()) / static_cast<double>(std::max<int64_t>(total, 1)))));  // Python round(): half to even
-        const size_t lead = keepStart ? 0 : static_cast<size_t>(std::max<int64_t>(0, durations.front() - 1)) * spf;
-        const size_t trail = static_cast<size_t>(std::max<int64_t>(0, durations.back() - 1)) * spf;
+        // Clamped first: durations from a damaged model could overflow.
+        auto frames = [&](int64_t d) { return static_cast<size_t>(std::clamp<int64_t>(d - 1, 0, static_cast<int64_t>(w.size()))); };
+        const size_t lead = keepStart ? 0 : std::min(frames(durations.front()) * spf, w.size());
+        const size_t trail = std::min(frames(durations.back()) * spf, w.size());
         if (lead + trail + spf < w.size()) {
             w.erase(w.end() - static_cast<ptrdiff_t>(trail), w.end());
             w.erase(w.begin(), w.begin() + static_cast<ptrdiff_t>(lead));

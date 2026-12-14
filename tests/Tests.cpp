@@ -296,7 +296,9 @@ void TestTextNormalization() {
         {"Speakers (2- High Definition Audio)", "Speakers (two- High Definition Audio)"},
         {"LG 27GL850 v1.2.3", "LG 27GL850 v1. two point three"},
         {"3/4 of 1/2", "three quarters of a half"},
-        {"5.1 surround 7.1ch", "five point one surround seven. 1ch"},
+        {"5.1 surround 7.1ch", "five point one surround seven point one channel"},  // not as Kitten
+        {"7.1Surround Line 2 In", "seven point one Surround Line two In"},
+        {"2 in 5 min", "two inches five minutes"},
         {"2.4GHz dongle", "two point four gigahertz dongle"},
         {"1st 2nd 3rd 4th 21st", "first second third fourth twenty-first"},
         {"10-20 Hz", "ten-twenty hertz"},
@@ -307,7 +309,7 @@ void TestTextNormalization() {
         {"1,234 items", "one thousand, two hundred and thirty-four items"},
         {"3.5mm jack", "three point five millimetres jack"},
         {"1 km", "one kilometre"},
-        {"2K monitor", "two thousand monitor"},
+        {"2K monitor", "2K monitor"},  // not as Kitten: a resolution, left for the pronouncer ("two K")
         {"-3 dB", "minus three dB"},
         {"Mic [Front]", "Mic Front"},
         {"café “quoted” — dash", "café \"quoted\" - dash"},

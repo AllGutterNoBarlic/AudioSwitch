@@ -30,6 +30,14 @@ constexpr DWORD kRetryDelaysMs[] = {5000, 15000, 45000};
 // A helper that runs this long is stuck (a run takes seconds), and is stopped.
 constexpr DWORD kHelperTimeoutMs = 5 * 60 * 1000;
 constexpr DWORD kHelperTimedOut = WAIT_TIMEOUT;  // its exit code then
+constexpr DWORD kTickSlackMs = 1000;              // GetTickCount64 moves in 16 ms steps
+
+// A phrase as the helper gets it: one line, trimmed.
+std::wstring CleanPhrase(std::wstring phrase) {
+    std::replace(phrase.begin(), phrase.end(), L'\r', L' ');
+    std::replace(phrase.begin(), phrase.end(), L'\n', L' ');
+    return util::Trim(phrase);
+}
 constexpr int kGapSamples = voice::kSampleRate * 6 / 100;       // between parts
 constexpr int kSentenceSamples = voice::kSampleRate * 30 / 100;  // at a "."
 
@@ -66,8 +74,15 @@ bool WriteWholeFile(const std::wstring& path, std::string_view bytes) {
     return ok;
 }
 
-// Deletes a folder this class made, and everything in it.
+// Deletes a folder this class made, and everything in it. A link to a
+// folder elsewhere is removed, not followed.
 void DeleteTree(const std::wstring& dir) {
+    const DWORD attributes = GetFileAttributesW(dir.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return;
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        RemoveDirectoryW(dir.c_str());
+        return;
+    }
     WIN32_FIND_DATAW found;
     HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &found);
     if (find != INVALID_HANDLE_VALUE) {
@@ -194,6 +209,8 @@ struct NaturalVoice::Job {
     std::atomic<uint64_t> bytes{0};
     std::atomic<bool> retrying{false};  // waiting to try again after a failure
     std::atomic<bool> finished{false};
+    std::atomic<bool> exited{false};  // the thread is done with the folder, cancelled or not
+    std::shared_ptr<Job> previous;    // a cancelled download to wait for
     bool ok = false;  // set before `finished`
     std::wstring error;
 };
@@ -391,6 +408,10 @@ bool Extract(const std::wstring& archive, const char* member, const std::wstring
 
 void RunDownload(std::shared_ptr<NaturalVoice::Job> job) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Turned off and on quickly: let the first download let go of the files
+    // (even if this one is cancelled too, so the last to exit is the last).
+    while (job->previous && !job->previous->exited) Sleep(100);
+    job->previous.reset();
     const std::wstring temp = job->folder + util::Printf(L"\\download-%llu", GetTickCount64());
     std::wstring error;
     bool ok = SHCreateDirectoryExW(nullptr, job->folder.c_str(), nullptr) == ERROR_SUCCESS || Exists(job->folder);
@@ -434,10 +455,12 @@ void RunDownload(std::shared_ptr<NaturalVoice::Job> job) {
     }
     if (ok && !job->cancel) ok = WriteWholeFile(job->folder + L"\\" + kMarkerName, kMarkerText);
     DeleteTree(temp);
-    if (job->cancel) return;
-    job->ok = ok;
-    job->error = ok ? std::wstring() : (error.empty() ? std::wstring(L"Download failed") : error);
-    job->finished = true;
+    if (!job->cancel) {
+        job->ok = ok;
+        job->error = ok ? std::wstring() : (error.empty() ? std::wstring(L"Download failed") : error);
+        job->finished = true;
+    }
+    job->exited = true;
     PostMessageW(job->hwnd, job->message, kDownloadDone, 0);
 }
 
@@ -473,21 +496,15 @@ std::wstring NaturalVoice::ClipFolder() const {
     return m_folder + L"\\clips\\" + m_voice;
 }
 
-// Calls `action` with each voice's clip folder and the voice's name.
+// Calls `action` with each voice's clip folder and the voice's name. Only
+// the voices' own folders: anything else in clips\ isn't this class's.
 void NaturalVoice::ForEachClipFolder(const std::function<void(const std::wstring&, const std::wstring&)>& action) const {
-    const std::wstring clips = m_folder + L"\\clips";
-    WIN32_FIND_DATAW found;
-    HANDLE find = FindFirstFileW((clips + L"\\*").c_str(), &found);
-    if (find == INVALID_HANDLE_VALUE) return;
-    std::vector<std::wstring> names;
-    do {
-        const std::wstring name = found.cFileName;
-        if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-            name != L"." && name != L"..")
-            names.push_back(name);
-    } while (FindNextFileW(find, &found));
-    FindClose(find);
-    for (const std::wstring& name : names) action(clips + L"\\" + name, name);
+    if (m_folder.empty()) return;
+    for (const voice::VoiceInfo& v : voice::Voices()) {
+        const std::wstring dir = m_folder + L"\\clips\\" + v.id;
+        const DWORD attributes = GetFileAttributesW(dir.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) action(dir, v.id);
+    }
 }
 
 namespace {
@@ -518,12 +535,15 @@ void NaturalVoice::RefreshFilesSize() {
 
 bool NaturalVoice::RemoveFiles() {
     if (m_enabled || m_folder.empty()) return false;
+    if (m_stoppingJob && !m_stoppingJob->exited) return false;  // a cancelled download is still letting go
     // Only what this class puts there: a portable copy's Voice folder sits
     // next to the user's own files.
     for (const Download& d : Downloads()) DeleteFileW((m_folder + L"\\" + d.name).c_str());
     DeleteFileW((m_folder + L"\\" + kMarkerName).c_str());
     DeleteMatching(m_folder, L"download-*");
-    DeleteTree(m_folder + L"\\clips");
+    ForEachClipFolder([](const std::wstring& dir, const std::wstring&) { DeleteTree(dir); });
+    DeleteMatching(m_folder + L"\\clips", L"request-*.txt");
+    RemoveDirectoryW((m_folder + L"\\clips").c_str());
     RemoveDirectoryW(m_folder.c_str());
     m_installed = false;
     m_rendered = false;
@@ -541,6 +561,7 @@ void NaturalVoice::SetVoice(const std::wstring& voice) {
     StopHelper();
     m_queue.clear();
     m_pending.clear();
+    m_unsaved.clear();
     m_rendered = false;
     // One voice's clips at a time: the others are made again if chosen.
     if (!m_folder.empty())
@@ -570,11 +591,12 @@ void NaturalVoice::SetEnabled(bool enabled) {
     if (!enabled) {
         if (m_job) {
             m_job->cancel = true;
-            m_job.reset();
+            m_stoppingJob = std::move(m_job);
         }
         StopHelper();
         m_queue.clear();
         m_pending.clear();
+        RefreshFilesSize();
         return;
     }
     // Turning it on again is how to retry after a problem, phrases that
@@ -582,6 +604,7 @@ void NaturalVoice::SetEnabled(bool enabled) {
     m_error.clear();
     m_advice.clear();
     m_helperFailures = 0;
+    m_unsaved.clear();
     if (Exists(m_folder))
         ForEachClipFolder([](const std::wstring& dir, const std::wstring&) { DeleteMatching(dir, L"*.fail"); });
     m_installed = IsInstalled();
@@ -595,6 +618,7 @@ void NaturalVoice::StartDownload() {
     m_job->hwnd = m_hwnd;
     m_job->message = m_message;
     m_job->folder = m_folder;
+    if (m_stoppingJob && !m_stoppingJob->exited) m_job->previous = m_stoppingJob;
     util::Log(L"Natural voice: installing to %s (up to %s to download)", m_folder.c_str(), Megabytes(DownloadSize()).c_str());
     try {
         std::thread(RunDownload, m_job).detach();
@@ -680,19 +704,18 @@ bool NaturalVoice::StatusIsError() const {
 }
 
 std::wstring NaturalVoice::ClipPath(const std::wstring& phrase, const wchar_t* extension) const {
-    return ClipFolder() + L"\\" + voice::ClipFileName(phrase) + extension;
+    return ClipFolder() + L"\\" + voice::ClipFileName(CleanPhrase(phrase)) + extension;
 }
 
 bool NaturalVoice::HasClipOrFailed(const std::wstring& phrase) const {
-    return Exists(ClipPath(phrase, L".wav")) || Exists(ClipPath(phrase, L".fail"));
+    return Exists(ClipPath(phrase, L".wav")) || Exists(ClipPath(phrase, L".fail")) ||
+           m_unsaved.count(CleanPhrase(phrase));
 }
 
 void NaturalVoice::Prepare(const std::vector<std::wstring>& phrases) {
     if (!m_enabled || !m_installed || !m_error.empty() || m_needsRuntime) return;
-    for (std::wstring phrase : phrases) {
-        std::replace(phrase.begin(), phrase.end(), L'\r', L' ');
-        std::replace(phrase.begin(), phrase.end(), L'\n', L' ');
-        phrase = util::Trim(phrase);
+    for (const std::wstring& raw : phrases) {
+        const std::wstring phrase = CleanPhrase(raw);
         if (phrase.empty() || phrase == L"." || phrase.size() > kMaxPhraseLength || m_pending.count(phrase)) continue;
         if (HasClipOrFailed(phrase)) continue;
         m_pending.insert(phrase);
@@ -735,7 +758,7 @@ void NaturalVoice::StartHelper() {
     // Called when it exits, or when it has run too long.
     const bool waiting = RegisterWaitForSingleObject(
         &m_helperWait, m_helper,
-        [](void* context, BOOLEAN) {
+        [](void* context, BOOLEAN) {  // on a thread pool thread: only posts
             const auto* self = static_cast<const NaturalVoice*>(context);
             PostMessageW(self->m_hwnd, self->m_message, kHelperDone, 0);
         },
@@ -755,14 +778,14 @@ void NaturalVoice::OnHelperExit() {
     if (WaitForSingleObject(m_helper, 0) != WAIT_OBJECT_0) {
         // Still running: either this message is from an earlier helper, or
         // this one is stuck.
-        if (GetTickCount64() - m_helperStarted < kHelperTimeoutMs) return;
+        if (GetTickCount64() - m_helperStarted < kHelperTimeoutMs - kTickSlackMs) return;
         util::Log(L"Natural voice: the helper is stuck; stopping it");
         TerminateProcess(m_helper, kHelperTimedOut);
         WaitForSingleObject(m_helper, 5000);
     }
     DWORD code = 0;
     GetExitCodeProcess(m_helper, &code);
-    if (m_helperWait) UnregisterWaitEx(m_helperWait, nullptr);
+    if (m_helperWait) UnregisterWaitEx(m_helperWait, INVALID_HANDLE_VALUE);  // before the handle closes
     m_helperWait = nullptr;
     CloseHandle(m_helper);
     m_helper = nullptr;
@@ -782,6 +805,13 @@ void NaturalVoice::OnHelperExit() {
         case voice::HelperExit::Ok:
             m_helperFailures = 0;
             m_rendered = true;
+            // A clip it couldn't save (a full disk, a read-only folder) isn't
+            // asked for again this session: Windows' voice says it.
+            for (const std::wstring& phrase : rendering)
+                if (!HasClipOrFailed(phrase)) {
+                    util::Log(L"Natural voice: couldn't save the clip for \"%s\"", phrase.c_str());
+                    m_unsaved.insert(phrase);
+                }
             break;
         case voice::HelperExit::RuntimeMissing:
             damaged(L"Couldn't load the voice",
@@ -807,6 +837,7 @@ void NaturalVoice::OnHelperExit() {
                 if (Exists(busy)) {
                     util::Log(L"Natural voice: couldn't render \"%s\"", phrase.c_str());
                     MoveFileExW(busy.c_str(), ClipPath(phrase, L".fail").c_str(), MOVEFILE_REPLACE_EXISTING);
+                    progress = true;  // the voice loaded; that one phrase is the trouble
                 } else if (Exists(ClipPath(phrase, L".wav"))) {
                     progress = true;
                 } else if (!Exists(ClipPath(phrase, L".fail"))) {
@@ -855,7 +886,12 @@ NaturalVoice::Event NaturalVoice::OnMessage(WPARAM wp, LPARAM) {
         case kDownloadProgress:
             return m_job ? Event::StateChanged : Event::None;
         case kDownloadDone:
-            if (!m_job || !m_job->finished) return Event::None;  // from a download that was cancelled
+            if (m_stoppingJob && m_stoppingJob->exited) {  // a cancelled download has let go of its files
+                m_stoppingJob.reset();
+                RefreshFilesSize();
+                if (!m_job) return Event::StateChanged;
+            }
+            if (!m_job || !m_job->finished) return Event::None;
             FinishDownload();
             return Event::StateChanged;
         case kHelperDone:

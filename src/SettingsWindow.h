@@ -219,6 +219,8 @@ private:
     HWND m_hwnd = nullptr;
     HICON m_iconSmall = nullptr;
     bool m_welcome = false;
+    bool m_choosingVoice = false;  // the voice menu is open
+    bool m_removeFailed = false;   // some of the natural voice's files couldn't be deleted
     bool m_closing = false;
 
     UINT m_dpi = 96;
@@ -266,5 +268,6 @@ private:
     gfx::Dib m_dib;
     ComPtr<ID2D1DCRenderTarget> m_target;
     ComPtr<ID2D1SolidColorBrush> m_brush;
-    ComPtr<IDWriteTextFormat> m_body, m_bodyStrong, m_caption, m_keycap, m_center, m_glyph, m_glyphSmall, m_wrap;
+    ComPtr<IDWriteTextFormat> m_body, m_bodyStrong, m_caption, m_keycap, m_center, m_glyph, m_glyphSmall, m_wrap,
+        m_captionWrap;
 };

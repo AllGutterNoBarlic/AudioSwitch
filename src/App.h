@@ -44,7 +44,7 @@ public:
     // Plays what a switch will sound like with this sound setting.
     void PreviewSound(SoundMode mode);
     // Deletes the natural voice's downloaded files, while it's turned off.
-    void RemoveNaturalVoice();
+    bool RemoveNaturalVoice();
     // The natural voice's progress and problems, for Settings.
     const NaturalVoice& GetNaturalVoice() const { return m_naturalVoice; }
     // Checks and applies new settings. On failure nothing changes and

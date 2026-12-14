@@ -180,7 +180,7 @@ LRESULT Overlay::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void Overlay::Show(const OverlayContent& content) {
-    if (!m_hwnd) return;
+    if (!m_hwnd || !m_titleFormat || !m_subtitleFormat || !m_statusFormat || !m_glyphFormat || !m_smallGlyphFormat) return;
     m_content = content;
     KillTimer(m_hwnd, kHideTimer);
     m_hideDeferred = false;

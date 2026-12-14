@@ -24,7 +24,7 @@ BEGIN
             VALUE "FileDescription", "AudioSwitch"
             VALUE "FileVersion", AUDIOSWITCH_VERSION_STR
             VALUE "InternalName", "AudioSwitch"
-            VALUE "LegalCopyright", "MIT License"
+            VALUE "LegalCopyright", "Copyright (c) 2026 AudioSwitch contributors. MIT License."
             VALUE "OriginalFilename", "AudioSwitch.exe"
             VALUE "ProductName", "AudioSwitch"
             VALUE "ProductVersion", AUDIOSWITCH_VERSION_STR

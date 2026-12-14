@@ -136,7 +136,7 @@ int App::Run(HINSTANCE instance, const LaunchOptions& options) {
         MessageBoxW(nullptr, L"AudioSwitch couldn't access the Windows audio system.", kAppName, MB_ICONERROR);
         return 1;
     }
-    m_overlay.Create(instance, m_hwnd);
+    if (!m_overlay.Create(instance, m_hwnd)) util::Log(L"The panel couldn't be created; it won't be shown");
     m_overlay.SetPlacement(m_settings.overlay);
     m_overlay.SetLevelSource([this] { return m_devices.GetInputPeak(); });
     m_overlay.SetActionHandler([this](OverlayAction action) { OnOverlayAction(action); });
@@ -213,7 +213,12 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == m_taskbarCreated && m_taskbarCreated) {
         UpdateTray(true);
-        if (m_tray.Readd()) KillTimer(m_hwnd, kTimerTrayRetry);
+        if (m_tray.Readd()) {
+            KillTimer(m_hwnd, kTimerTrayRetry);
+        } else {  // the new taskbar isn't taking icons yet
+            m_trayRetries = 0;
+            SetTimer(m_hwnd, kTimerTrayRetry, kTrayRetryMs, nullptr);
+        }
         return 0;
     }
     switch (msg) {
@@ -460,7 +465,16 @@ App::Result App::SwitchNext(Flow flow) {
 
 App::Result App::SwitchTo(Flow flow, const std::wstring& id) {
     Result r;
+    // The id may come from a menu or voice command made before the device
+    // was unplugged: check against the system as it is now.
+    if (!FindActive(flow, id)) RefreshDevices();
     const std::wstring name = DisplayNameForId(id, flow);
+    if (!FindActive(flow, id)) {
+        r.outcome = Outcome::Warning;
+        r.message = name + L" isn't connected";
+        r.spoken = {name, L"isn't connected"};
+        return r;
+    }
     std::wstring& current = flow == Flow::Output ? m_defaultOutput : m_defaultInput;
     if (id == current) {
         r.outcome = Outcome::Unchanged;
@@ -1150,11 +1164,12 @@ void App::PreviewNaturalVoiceIfReady() {
     if (working && m_settingsWindow && m_naturalVoice.CanSay({PreviewPhrase()})) PreviewSound(SoundMode::Speech);
 }
 
-void App::RemoveNaturalVoice() {
-    if (m_naturalVoice.Enabled()) return;
-    m_naturalVoice.RemoveFiles();
+bool App::RemoveNaturalVoice() {
+    if (m_naturalVoice.Enabled()) return false;
+    const bool removed = m_naturalVoice.RemoveFiles();
     m_naturalVoiceState = m_naturalVoice.GetState();
     if (m_settingsWindow) m_settingsWindow->Refresh();
+    return removed;
 }
 
 void App::PrepareNaturalVoice() {

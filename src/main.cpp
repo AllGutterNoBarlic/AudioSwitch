@@ -19,10 +19,10 @@ constexpr wchar_t kUsage[] =
     L"Runs in the notification area. Options:\n\n"
     L"  --switch-output\tSwitch to the next playback device\n"
     L"  --switch-input\tSwitch to the next microphone\n"
-    L"  --show\t\tShow the current devices\n"
+    L"  --show\t\tShow the panel with the current devices\n"
     L"  --settings\t\tOpen Settings\n"
     L"  --exit\t\tClose the running AudioSwitch\n"
-    L"  --log\t\tWrite a log to %TEMP%\\AudioSwitch.log\n\n"
+    L"  --log\t\tWrite a log to %TEMP%\\AudioSwitch.log (when starting it)\n\n"
     L"The switch options work well with macro keys and Stream Deck buttons.";
 
 bool ParseArgs(LaunchOptions& options) {

@@ -163,8 +163,9 @@ IFACEMETHODIMP SettingsElement::GetPropertyValue(PROPERTYID property, VARIANT* o
         case UIA_LocalizedControlTypePropertyId:
             return String(out, info.localizedType);
         case UIA_AutomationIdPropertyId: {
-            static const wchar_t* const kinds[] = {L"",       L"Device", L"Rename", L"Shortcut", L"Toggle", L"Words",
-                                                   L"Choice", L"Link",   L"Close",  L"Heading",  L"Text"};
+            // By Kind. Segmented controls were "Choice" first; the voice menu came later.
+            static const wchar_t* const kinds[] = {L"",       L"Device", L"Rename",  L"Shortcut", L"Toggle", L"Words",
+                                                   L"Choice", L"Link",   L"Close",   L"Heading",  L"Text",   L"Picker"};
             const size_t kind = static_cast<size_t>(m_target.kind);
             std::wstring id = kind < std::size(kinds) ? kinds[kind] : L"Item";
             id += L"." + std::to_wstring(m_target.a) + L"." +

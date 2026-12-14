@@ -1,6 +1,7 @@
 #include "MiniJson.h"
 
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 
 namespace json {
@@ -115,8 +116,10 @@ private:
     bool Number(double& out) {
         const char* first = m_text.data() + m_pos;
         const char* last = m_text.data() + m_text.size();
+        // JSON's numbers only: from_chars would also take "nan" and "inf".
+        if (first == last || (*first != '-' && (*first < '0' || *first > '9'))) return false;
         const auto [ptr, ec] = std::from_chars(first, last, out);
-        if (ec != std::errc() || ptr == first) return false;
+        if (ec != std::errc() || ptr == first || !std::isfinite(out)) return false;
         m_pos += static_cast<size_t>(ptr - first);
         return true;
     }

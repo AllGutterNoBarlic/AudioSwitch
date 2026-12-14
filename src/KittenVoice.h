@@ -53,13 +53,15 @@ float Loudness(const std::vector<float>& audio);
 std::vector<int16_t> ToPcm(const std::vector<float>& audio);
 
 // Exit codes of the helper process.
+// Away from the codes a crash ends with (3 from abort(), 0xC... from an
+// exception), which the app treats as a crash on the phrase being said.
 enum class HelperExit : int {
     Ok = 0,
-    BadArguments = 2,
-    RuntimeMissing = 3,    // onnxruntime.dll didn't load: its files or the VC++ runtime are missing
-    RuntimeTooOld = 4,     // the VC++ runtime is older than onnxruntime.dll needs
-    ModelFailed = 5,       // the model or voice didn't load
-    TextDataFailed = 6,    // a pronunciation file didn't load
+    BadArguments = 20,
+    RuntimeMissing = 21,  // onnxruntime.dll didn't load: its files or the VC++ runtime are missing
+    RuntimeTooOld = 22,   // the VC++ runtime is older than onnxruntime.dll needs
+    ModelFailed = 23,     // the model or voice didn't load
+    TextDataFailed = 24,  // a pronunciation file didn't load
 };
 
 // Runs the helper modes; `args` are the arguments after the exe path.
