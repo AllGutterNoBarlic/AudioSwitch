@@ -40,6 +40,15 @@ target_compile_definitions(audioswitch_core PUBLIC
     WIN32_LEAN_AND_MEAN NOMINMAX
     _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A000006)
 
+option(AUDIOSWITCH_DEMO
+    "Build a demo copy with made-up devices and a scripted voice, for the README's screenshots (see docs/media)" OFF)
+if(AUDIOSWITCH_DEMO)
+    # It runs next to an everyday copy.
+    set(AUDIOSWITCH_DEV_INSTANCE ON)
+    target_sources(audioswitch_core PRIVATE src/Demo.cpp)
+    target_compile_definitions(audioswitch_core PUBLIC AUDIOSWITCH_DEMO)
+endif()
+
 option(AUDIOSWITCH_DEV_INSTANCE
     "Build a copy that runs next to an everyday AudioSwitch, with its own settings and startup entry" OFF)
 if(AUDIOSWITCH_DEV_INSTANCE)

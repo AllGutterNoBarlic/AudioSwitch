@@ -40,6 +40,12 @@ D2D1_COLOR_F Black(float a) { return D2D1::ColorF(0.0f, 0.0f, 0.0f, a); }
 // The accent palette Windows derives from the user's accent color:
 // [0] Light3 [1] Light2 [2] Light1 [3] Accent [4] Dark1 [5] Dark2 [6] Dark3.
 bool ReadAccent(int index, D2D1_COLOR_F& out) {
+#ifdef AUDIOSWITCH_DEMO
+    // Demo builds show the Windows default blue, not this PC's accent color.
+    (void)index;
+    (void)out;
+    return false;
+#else
     BYTE palette[32] = {};
     DWORD size = sizeof(palette);
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
@@ -49,6 +55,7 @@ bool ReadAccent(int index, D2D1_COLOR_F& out) {
     const BYTE* c = palette + index * 4;
     out = D2D1::ColorF(c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, 1.0f);
     return true;
+#endif
 }
 
 }  // namespace

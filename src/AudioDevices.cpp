@@ -5,6 +5,44 @@
 
 #include <algorithm>
 
+#ifdef AUDIOSWITCH_DEMO
+
+// Demo builds show made-up devices and never change the PC's (see Demo.h).
+#include "Demo.h"
+
+AudioDevices::~AudioDevices() = default;
+
+HRESULT AudioDevices::Init(HWND notifyWnd, UINT notifyMsg) {
+    demo::WatchDevices(notifyWnd, notifyMsg);
+    return S_OK;
+}
+
+void AudioDevices::Shutdown() {
+    demo::WatchDevices(nullptr, 0);
+}
+
+std::vector<AudioDevice> AudioDevices::GetActive(Flow flow) const {
+    return demo::Devices(flow);
+}
+
+bool AudioDevices::GetDevice(const std::wstring& id, AudioDevice& out) const {
+    return demo::Device(id, out);
+}
+
+std::wstring AudioDevices::GetDefaultId(Flow flow) const {
+    return demo::DefaultId(flow);
+}
+
+HRESULT AudioDevices::SetDefault(const std::wstring& id, bool) const {
+    return demo::SetDefault(id);
+}
+
+float AudioDevices::GetInputPeak() {
+    return demo::InputPeak();
+}
+
+#else
+
 namespace {
 
 // Property keys, spelled out so this file needs no INITGUID tricks.
@@ -208,3 +246,5 @@ float AudioDevices::GetInputPeak() {
     }
     return std::clamp(peak, 0.0f, 1.0f);
 }
+
+#endif  // AUDIOSWITCH_DEMO

@@ -41,7 +41,7 @@ public:
     bool InitWithStream(HWND notifyWnd, UINT notifyMsg, IUnknown* stream, std::wstring* error);
     void Shutdown();
 
-    bool IsReady() const { return m_context != nullptr; }
+    bool IsReady() const;
     bool IsListening() const { return m_listening; }
     std::wstring EngineName() const { return m_engineName; }
 
