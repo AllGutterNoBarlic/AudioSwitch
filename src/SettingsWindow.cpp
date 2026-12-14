@@ -118,9 +118,11 @@ constexpr const wchar_t* kShortcutTitles[] = {L"Show panel and listen", L"Switch
 constexpr wchar_t kHoldDescription[] = L"Hold to talk, or tap to listen for 5 seconds";
 constexpr wchar_t kRecordingHint[] = L"Press the keys you want. Backspace removes it, Esc cancels.";
 constexpr const wchar_t* kWordTitles[] = {L"Words for playback", L"Words for microphone"};
-constexpr const wchar_t* kToggleTitles[] = {L"Voice commands", L"Switch calls too", L"Start with Windows"};
+constexpr const wchar_t* kToggleTitles[] = {L"Voice commands", L"Switch calls too", L"Start with Windows",
+                                            L"Natural voice"};
+// Natural voice's description is its status (NaturalVoice::Status).
 constexpr const wchar_t* kToggleDescriptions[] = {L"Works offline, with Windows speech recognition",
-                                                  L"Also change the device apps use for calls", L""};
+                                                  L"Also change the device apps use for calls", L"", L""};
 constexpr const wchar_t* kSegmentTitles[] = {L"Sound", L"Panel"};
 constexpr const wchar_t* kSegmentOptions[2][3] = {{L"Chime", L"Say name", L"None"}, {L"Bottom", L"Top", L"Off"}};
 constexpr wchar_t kLinkText[] = L"Windows sound settings";
@@ -311,6 +313,10 @@ void SettingsWindow::FlipToggle(int which) {
             break;
         case kToggleCalls:
             Apply([](Settings& s) { s.switchCommunications = !s.switchCommunications; }, nullptr);
+            break;
+        case kToggleNatural:
+            // Turning it on downloads it the first time; App says a name once it is ready.
+            Apply([](Settings& s) { s.naturalVoice = !s.naturalVoice; }, nullptr);
             break;
         case kToggleStartup: {
             const bool want = !m_startupEnabled;
@@ -736,31 +742,46 @@ void SettingsWindow::Build(ID2D1RenderTarget* rt) {
     // General
     y = Header(rt, L"General", left, y);
     {
-        const std::vector<float> heights = {kRowH, kRowH, kRowTallH, kRowH};
+        // "Natural voice" only matters when names are said.
+        const bool speech = s.sound == SoundMode::Speech;
+        std::vector<float> heights = {kRowH, kRowH, kRowTallH, kRowH};
+        if (speech) heights.insert(heights.begin() + 1, kRowTallH);
         float h = 0;
         for (float v : heights) h += v;
         Card(rt, D2D1::RectF(left, y, right, y + h), heights);
+        size_t next = 0;
 
-        D2D1_RECT_F row = D2D1::RectF(left, y, right, y + heights[0]);
+        D2D1_RECT_F row = D2D1::RectF(left, y, right, y + heights[next++]);
         SegmentControl(rt, kSegmentSound, SoundIndex(s.sound), right - kInset, (row.top + row.bottom) / 2);
         RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), kSegmentTitles[kSegmentSound], L"",
                  m_c.text2, true);
 
-        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[1]);
+        const NaturalVoice& natural = m_app.GetNaturalVoice();
+        if (speech) {
+            row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[next++]);
+            ToggleControl(rt, kToggleNatural, s.naturalVoice, right - kInset, (row.top + row.bottom) / 2);
+            RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom),
+                     kToggleTitles[kToggleNatural], natural.Status(),
+                     natural.StatusIsError() ? m_c.error : m_c.text2, true);
+        }
+
+        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[next++]);
         SegmentControl(rt, kSegmentPanel, PanelIndex(s.overlay), right - kInset, (row.top + row.bottom) / 2);
         RowLabel(rt, D2D1::RectF(row.left, row.top, right - 300, row.bottom), kSegmentTitles[kSegmentPanel], L"",
                  m_c.text2, true);
 
-        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[2]);
+        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[next++]);
         ToggleControl(rt, kToggleCalls, s.switchCommunications, right - kInset, (row.top + row.bottom) / 2);
         RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom),
                  kToggleTitles[kToggleCalls], kToggleDescriptions[kToggleCalls], m_c.text2, true);
 
-        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[3]);
+        row = D2D1::RectF(left, row.bottom, right, row.bottom + heights[next++]);
         ToggleControl(rt, kToggleStartup, m_startupEnabled, right - kInset, (row.top + row.bottom) / 2);
         RowLabel(rt, D2D1::RectF(row.left, row.top, m_hits.back().rect.left - 12, row.bottom),
                  kToggleTitles[kToggleStartup], kToggleDescriptions[kToggleStartup], m_c.text2, true);
         y += h;
+        if (speech && s.naturalVoice && !natural.Advice().empty())
+            y = Caption(rt, natural.Advice(), m_c.error, left, right, y);
         if (!m_startupError.empty()) y = Caption(rt, m_startupError, m_c.error, left, right, y);
     }
 
@@ -1577,14 +1598,20 @@ SettingsWindow::A11yInfo SettingsWindow::Describe(const Target& t) {
             break;
         }
         case Kind::Toggle: {
-            if (t.a < 0 || t.a > 2) break;
-            const bool on = t.a == kToggleVoice ? s.voiceEnabled
-                            : t.a == kToggleCalls ? s.switchCommunications
-                                                  : m_startupEnabled;
+            if (t.a < 0 || t.a > kToggleNatural) break;
+            const bool on = t.a == kToggleVoice     ? s.voiceEnabled
+                            : t.a == kToggleCalls   ? s.switchCommunications
+                            : t.a == kToggleNatural ? s.naturalVoice
+                                                    : m_startupEnabled;
             info.controlType = UIA_ButtonControlTypeId;
             info.localizedType = L"toggle switch";
             info.name = kToggleTitles[t.a];
             info.help = kToggleDescriptions[t.a];
+            if (t.a == kToggleNatural) {
+                const NaturalVoice& natural = m_app.GetNaturalVoice();
+                info.help = natural.Status();
+                if (s.naturalVoice && !natural.Advice().empty()) info.help += L". " + natural.Advice();
+            }
             if (t.a == kToggleVoice && s.voiceEnabled && !m_app.VoiceError().empty()) info.help = m_app.VoiceError();
             if (t.a == kToggleStartup && !m_startupError.empty()) info.help = m_startupError;
             info.toggle = on ? 1 : 0;
@@ -1744,6 +1771,8 @@ void SettingsWindow::NoticeTexts(std::wstring (&out)[kNoticeCount]) const {
     out[1] = !m_shortcutError.empty() ? m_shortcutError : m_app.HotkeyError();
     out[2] = m_startupError;
     if (m_app.GetSettings().voiceEnabled) out[3] = m_app.VoiceError();
+    const Settings& s = m_app.GetSettings();
+    if (s.sound == SoundMode::Speech && s.naturalVoice) out[4] = m_app.GetNaturalVoice().Advice();
 }
 
 SettingsWindow::A11yItem SettingsWindow::CaptureA11yItem(const Target& target, const std::wstring& key) {

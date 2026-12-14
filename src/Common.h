@@ -37,6 +37,7 @@ inline constexpr UINT WM_APP_SPEECH = WM_APP + 3;    // SAPI has events queued
 inline constexpr UINT WM_APP_COMMAND = WM_APP + 4;   // wParam = RemoteCommand, from a second instance
 inline constexpr UINT WM_APP_INIT_VOICE = WM_APP + 5;
 inline constexpr UINT WM_APP_SETTINGS_CLOSED = WM_APP + 6;
+inline constexpr UINT WM_APP_NATURAL_VOICE = WM_APP + 7;  // from NaturalVoice's download thread and helper
 
 // Commands a second instance (or a Stream Deck / macro tool) can send through
 // the command line: AudioSwitch.exe --switch-output

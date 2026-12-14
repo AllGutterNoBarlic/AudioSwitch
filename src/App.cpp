@@ -6,6 +6,7 @@
 #include "resource.h"
 
 #include <commctrl.h>
+#include <shlobj.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -140,7 +141,11 @@ int App::Run(HINSTANCE instance, const LaunchOptions& options) {
     m_overlay.SetLevelSource([this] { return m_devices.GetInputPeak(); });
     m_overlay.SetActionHandler([this](OverlayAction action) { OnOverlayAction(action); });
 
+    m_naturalVoice.Init(m_hwnd, WM_APP_NATURAL_VOICE, NaturalVoiceFolder());
+    m_feedback.SetNaturalVoice(&m_naturalVoice);
+
     RefreshDevices();
+    UpdateNaturalVoice(false);
     util::Log(L"%zu playback, %zu recording devices. Default playback: %s  recording: %s", m_outputs.size(),
               m_inputs.size(), m_defaultOutput.c_str(), m_defaultInput.c_str());
     if (!m_tray.Add(m_hwnd, WM_APP_TRAY, m_trayIcon, m_trayTip)) {
@@ -178,6 +183,8 @@ void App::Shutdown() {
     UnregisterHotkeys();
     m_voice.Shutdown();
     m_feedback.Shutdown();
+    m_feedback.SetNaturalVoice(nullptr);
+    m_naturalVoice.Shutdown();
     m_tray.Remove();
     m_overlay.Destroy();
     m_devices.Shutdown();
@@ -264,6 +271,10 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             ScheduleIdle();
             return 0;
 
+        case WM_APP_NATURAL_VOICE:
+            OnNaturalVoiceMessage(wp, lp);
+            return 0;
+
         case WM_APP_SETTINGS_CLOSED:
             m_settingsWindow.reset();
             ResumeHotkeys();
@@ -331,9 +342,11 @@ void App::RefreshDevices() {
             return x.id == y.id && x.name == y.name && x.adapter == y.adapter;
         });
     };
-    if (!sameNames(outputs, m_outputs) || !sameNames(inputs, m_inputs)) m_grammarDirty = true;
+    const bool namesChanged = !sameNames(outputs, m_outputs) || !sameNames(inputs, m_inputs);
+    if (namesChanged) m_grammarDirty = true;
     m_outputs = std::move(outputs);
     m_inputs = std::move(inputs);
+    if (namesChanged) PrepareNaturalVoice();  // a new device's name, ready before it is first said
     m_defaultOutput = m_devices.GetDefaultId(Flow::Output);
     m_defaultInput = m_devices.GetDefaultId(Flow::Input);
     if (oldInput != m_defaultInput) m_devices.ResetInputMeter();
@@ -440,7 +453,8 @@ App::Result App::SwitchNext(Flow flow) {
         r.message = std::wstring(L"No other ") + kind + L" device to switch to";
     else
         r.message = std::wstring(L"No ") + kind + L" devices found";
-    r.spoken = r.message;
+    if (!choice.missing.empty()) r.spoken = {DisplayNameForId(choice.missing, flow), L"isn't connected"};
+    else r.spoken = {r.message};
     return r;
 }
 
@@ -451,14 +465,14 @@ App::Result App::SwitchTo(Flow flow, const std::wstring& id) {
     if (id == current) {
         r.outcome = Outcome::Unchanged;
         r.message = L"Already using " + name;
-        r.spoken = name;
+        r.spoken = {name};
         return r;
     }
     const HRESULT hr = m_devices.SetDefault(id, m_settings.switchCommunications);
     if (FAILED(hr)) {
         r.outcome = Outcome::Error;
         r.message = L"Couldn't switch to " + name;
-        r.spoken = r.message;
+        r.spoken = {L"Couldn't switch to", name};
         return r;
     }
     util::Log(L"Switched %s to %s", flow == Flow::Output ? L"playback" : L"recording", name.c_str());
@@ -474,7 +488,7 @@ App::Result App::SwitchTo(Flow flow, const std::wstring& id) {
     r.outcome = Outcome::Switched;
     // The highlighted row already shows the device; keep the status short.
     r.message = flow == Flow::Output ? L"Playback switched" : L"Microphone switched";
-    r.spoken = name;
+    r.spoken = {name};
     return r;
 }
 
@@ -489,11 +503,14 @@ App::Result App::Combine(const Result& output, const Result& input) {
     }
     if (output.outcome == Outcome::Switched && input.outcome == Outcome::Switched) {
         r.message = L"Playback and microphone switched";
-        r.spoken = output.spoken + L" and " + input.spoken;
+        r.spoken = output.spoken;
+        r.spoken.push_back(L"and");
     } else {
         r.message = output.message + L"  ·  " + input.message;
-        r.spoken = output.spoken + L". " + input.spoken;
+        r.spoken = output.spoken;
+        r.spoken.push_back(L".");
     }
+    r.spoken.insert(r.spoken.end(), input.spoken.begin(), input.spoken.end());
     return r;
 }
 
@@ -1077,9 +1094,76 @@ void App::PreviewSound(SoundMode mode) {
         m_feedback.Play(Chime::Output);
     } else if (mode == SoundMode::Speech) {
         const AudioDevice* output = FindActive(Flow::Output, m_defaultOutput);
-        m_feedback.Speak(output ? DisplayName(*output, Flow::Output) : std::wstring(L"No playback device"));
+        m_feedback.Speak({output ? DisplayName(*output, Flow::Output) : std::wstring(L"No playback device")});
         ScheduleIdle();  // releases the text-to-speech engine later
     }
+}
+
+// ---------------------------------------------------------------------------
+// The natural voice
+// ---------------------------------------------------------------------------
+
+std::wstring App::NaturalVoiceFolder() const {
+    // Next to settings.ini when AudioSwitch runs portable, otherwise in
+    // %LOCALAPPDATA% (it is a cache: it doesn't belong in a roaming profile).
+    const std::wstring& ini = m_store.Path();
+    const std::wstring dir = ini.substr(0, ini.find_last_of(L'\\'));
+    if (util::EqualsNoCase(dir, util::ExeDirectory())) return dir + L"\\Voice";
+    PWSTR local = nullptr;
+    std::wstring base;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) base = local;
+    CoTaskMemFree(local);
+    if (base.empty()) return dir + L"\\Voice";
+    return base + L"\\" + kAppName + L"\\Voice";
+}
+
+void App::UpdateNaturalVoice(bool preview) {
+    const bool on = m_settings.sound == SoundMode::Speech && m_settings.naturalVoice;
+    const bool wasOn = m_naturalVoice.Enabled();
+    m_naturalVoice.SetEnabled(on);
+    m_naturalVoiceState = m_naturalVoice.GetState();
+    if (!on) m_previewNaturalVoice = false;
+    if (!on || wasOn) return;
+    PrepareNaturalVoice();
+    // Turned on in Settings: say the playback device's name in the new voice,
+    // now if its clip is ready, otherwise once it is.
+    if (preview) m_previewNaturalVoice = true;
+    PreviewNaturalVoiceIfReady();
+}
+
+void App::PreviewNaturalVoiceIfReady() {
+    if (!m_previewNaturalVoice || m_naturalVoice.IsRendering()) return;
+    const NaturalVoice::State state = m_naturalVoice.GetState();
+    if (state == NaturalVoice::State::Downloading) return;
+    m_previewNaturalVoice = false;
+    if (state == NaturalVoice::State::Ready && m_settingsWindow) PreviewSound(SoundMode::Speech);
+}
+
+void App::PrepareNaturalVoice() {
+    if (!m_naturalVoice.Enabled()) return;
+    // Everything Report() and PreviewSound() can say: device names first.
+    std::vector<std::wstring> phrases;
+    for (const auto& d : m_outputs) phrases.push_back(DisplayName(d, Flow::Output));
+    for (const auto& d : m_inputs) phrases.push_back(DisplayName(d, Flow::Input));
+    for (const wchar_t* fixed : {L"and", L"isn't connected", L"Couldn't switch to", L"No playback device",
+                                 L"No other playback device to switch to", L"No other recording device to switch to",
+                                 L"No playback devices found", L"No recording devices found"})
+        phrases.emplace_back(fixed);
+    m_naturalVoice.Prepare(phrases);
+}
+
+void App::OnNaturalVoiceMessage(WPARAM wp, LPARAM lp) {
+    const NaturalVoice::Event event = m_naturalVoice.OnMessage(wp, lp);
+    if (event == NaturalVoice::Event::None) return;
+    const NaturalVoice::State before = m_naturalVoiceState;
+    m_naturalVoiceState = m_naturalVoice.GetState();
+    if (before == NaturalVoice::State::Downloading && m_naturalVoiceState != NaturalVoice::State::Downloading &&
+        m_naturalVoice.IsInstalled()) {
+        PrepareNaturalVoice();  // just installed: render the names
+        m_naturalVoiceState = m_naturalVoice.GetState();
+    }
+    PreviewNaturalVoiceIfReady();
+    if (m_settingsWindow) m_settingsWindow->Refresh();
 }
 
 bool App::ApplySettings(const Settings& settings, std::wstring& error) {
@@ -1129,6 +1213,8 @@ bool App::ApplySettings(const Settings& settings, std::wstring& error) {
         EnsureVoice(false);  // Settings shows any problem itself
         ScheduleIdle();
     }
+    UpdateNaturalVoice(settings.naturalVoice && !old.naturalVoice);
+    if (old.nicknames != settings.nicknames) PrepareNaturalVoice();  // a renamed device says its new name
     m_overlay.SetPlacement(m_settings.overlay);
     UpdateTray(true);
     return true;

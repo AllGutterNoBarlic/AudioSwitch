@@ -82,8 +82,8 @@ private:
         int toggle = -1;
     };
     // Hints and errors, each read out when it appears: recording hint,
-    // shortcut error, Start with Windows error, voice error.
-    static constexpr int kNoticeCount = 4;
+    // shortcut error, Start with Windows error, voice error, natural voice problem.
+    static constexpr int kNoticeCount = 5;
     struct A11yState {
         A11yItem focus;
         A11yItem subject;  // what a screen reader acted on
@@ -105,7 +105,7 @@ private:
         D2D1_COLOR_F selection, selectionText;  // the chosen option of a segmented control
         D2D1_COLOR_F error, focus, field;
     };
-    enum Toggle { kToggleVoice, kToggleCalls, kToggleStartup };
+    enum Toggle { kToggleVoice, kToggleCalls, kToggleStartup, kToggleNatural };
     enum Segment { kSegmentSound, kSegmentPanel };
     enum EndEdit { kEndCancel, kEndCommit, kEndCommitNext, kEndCommitPrev };
 

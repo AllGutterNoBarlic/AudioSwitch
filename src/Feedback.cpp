@@ -1,5 +1,6 @@
 #include "Feedback.h"
 
+#include "NaturalVoice.h"
 #include "Util.h"
 
 #include <mmsystem.h>
@@ -79,6 +80,7 @@ std::vector<BYTE> Feedback::Synthesize(Chime chime) {
 }
 
 void Feedback::Play(Chime chime) {
+    m_clipEndsAt = 0;  // a chime replaces a clip that is playing
     auto& wav = m_wavs[static_cast<int>(chime)];
     if (wav.empty()) wav = Synthesize(chime);
     // Each chime keeps its own buffer, so a new chime never overwrites one
@@ -87,8 +89,45 @@ void Feedback::Play(Chime chime) {
     PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 }
 
-void Feedback::Speak(const std::wstring& text) {
+std::wstring Feedback::JoinSpoken(const std::vector<std::wstring>& parts) {
+    std::wstring text;
+    for (const std::wstring& raw : parts) {
+        const std::wstring part = util::Trim(raw);
+        if (part.empty()) continue;
+        if (part == L".") {
+            if (!text.empty() && text.back() != L'.') text += L'.';
+            continue;
+        }
+        if (!text.empty()) text += L' ';
+        text += part;
+    }
+    return text;
+}
+
+void Feedback::StopClip() {
+    if (m_clipEndsAt == 0) return;
+    m_clipEndsAt = 0;
+    PlaySoundW(nullptr, nullptr, 0);
+}
+
+void Feedback::Speak(const std::vector<std::wstring>& parts) {
+    std::vector<BYTE> wav;
+    ULONGLONG milliseconds = 0;
+    if (m_natural && m_natural->Assemble(parts, wav, milliseconds)) {
+        if (m_voice) m_voice->Speak(nullptr, SPF_PURGEBEFORESPEAK, nullptr);
+        // Stop the current sound before its buffer changes hands.
+        PlaySoundW(nullptr, nullptr, 0);
+        m_previousClip = std::move(m_clip);
+        m_clip = std::move(wav);
+        // A fresh PlaySound opens the default device as it is now, so the
+        // name comes out of the device just chosen.
+        PlaySoundW(reinterpret_cast<LPCWSTR>(m_clip.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        m_clipEndsAt = GetTickCount64() + milliseconds + 150;
+        return;
+    }
+    const std::wstring text = JoinSpoken(parts);
     if (text.empty()) return;
+    StopClip();
     if (!m_voice) {
         if (FAILED(CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_voice)))) {
             util::Log(L"Text-to-speech unavailable; playing a chime instead");
@@ -103,6 +142,7 @@ void Feedback::Speak(const std::wstring& text) {
 }
 
 bool Feedback::IsSpeaking() const {
+    if (m_clipEndsAt && GetTickCount64() < m_clipEndsAt) return true;
     if (!m_voice) return false;
     SPVOICESTATUS status = {};
     return SUCCEEDED(m_voice->GetStatus(&status, nullptr)) && status.dwRunningState == SPRS_IS_SPEAKING;
@@ -114,6 +154,7 @@ void Feedback::ReleaseVoice() {
 
 void Feedback::Shutdown() {
     PlaySoundW(nullptr, nullptr, 0);
+    m_clipEndsAt = 0;
     if (m_voice) {
         m_voice->Speak(nullptr, SPF_PURGEBEFORESPEAK, nullptr);
         m_voice.Reset();

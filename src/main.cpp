@@ -3,6 +3,7 @@
 // handling; everything else lives in App.
 
 #include "App.h"
+#include "KittenVoice.h"
 #include "Util.h"
 #include "Version.h"
 
@@ -67,6 +68,17 @@ void ForwardToRunningInstance(const LaunchOptions& options) {
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, _In_ int) {
     HeapSetInformation(nullptr, HeapEnableTerminationOnCorruption, nullptr, 0);
+
+    // The natural voice's helper: the app starts its own exe to render speech
+    // clips, so the speech engine never loads into the app itself.
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        std::vector<std::wstring> args;
+        for (int i = 1; argv && i < argc; ++i) args.emplace_back(argv[i]);
+        LocalFree(argv);
+        if (const int helper = voice::RunHelper(args); helper >= 0) return helper;
+    }
 
     LaunchOptions options;
     if (!ParseArgs(options)) {
