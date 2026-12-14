@@ -16,13 +16,17 @@ namespace {
 
 // Written last when a download completes; change it to make everyone download again.
 constexpr wchar_t kMarkerName[] = L"voice.txt";
-constexpr char kMarkerText[] = "KittenTTS 2 nano (English, int8), voice Martha. Delete this folder to remove it.\r\n";
+constexpr char kMarkerText[] = "KittenTTS 2 nano (English, int8) and its ten voices. Delete this folder to remove it.\r\n";
 
 constexpr WPARAM kDownloadProgress = 1;
 constexpr WPARAM kDownloadDone = 2;
 constexpr WPARAM kHelperDone = 3;
 
 constexpr size_t kMaxPhrasesPerRun = 64;
+constexpr size_t kMaxPhraseLength = 200;
+// Waits before trying a failed download again: a dropped Wi-Fi connection
+// or a busy server usually recovers within a minute.
+constexpr DWORD kRetryDelaysMs[] = {5000, 15000, 45000};
 // A helper that runs this long is stuck (a run takes seconds), and is stopped.
 constexpr DWORD kHelperTimeoutMs = 5 * 60 * 1000;
 constexpr DWORD kHelperTimedOut = WAIT_TIMEOUT;  // its exit code then
@@ -143,9 +147,8 @@ constexpr NaturalVoice::Download kDownloads[] = {
     // KittenTTS 2 nano (Apache-2.0), pinned to one revision.
     {L"kitten_tts_2_nano_en.onnx", KITTEN_URL L"kitten_tts_2_nano_en.onnx", 17364795,
      "3a63a18b3f5cb1dbd99d7f53cb60fdb995e23a21e98d21f9f32d378668dab98e", nullptr, nullptr},
-    {L"martha.npy", KITTEN_URL L"voices_en.npz", 5224846,
-     "8dd673489b0130f23dd32d8c8b7cd49cf454cad029eaa6f0cd8c0f386c374e3e", "martha.npy",
-     "c41cf9bea24e04109144dd9e1e1c90de5b674ed1e62d7a82603d6bf152a44de4"},
+    {L"voices_en.npz", KITTEN_URL L"voices_en.npz", 5224846,
+     "8dd673489b0130f23dd32d8c8b7cd49cf454cad029eaa6f0cd8c0f386c374e3e", nullptr, nullptr},
     {L"vocab.json", KITTEN_URL L"vocab.json", 1313, "f96ba7baac25095152c28d9d23bca33685cd7411aad802f9fb1c9a3d2b06d046",
      nullptr, nullptr},
     {L"cmu_misaki_us.json", KITTEN_URL L"g2p/cmu_misaki_us.json", 3418388,
@@ -189,6 +192,7 @@ struct NaturalVoice::Job {
     std::wstring folder;
     std::atomic<bool> cancel{false};
     std::atomic<uint64_t> bytes{0};
+    std::atomic<bool> retrying{false};  // waiting to try again after a failure
     std::atomic<bool> finished{false};
     bool ok = false;  // set before `finished`
     std::wstring error;
@@ -262,9 +266,11 @@ struct Internet {
 };
 
 // Downloads `d` to `path`, checking its size and hash. `done` is how many
-// bytes earlier files took, for progress.
+// bytes earlier files took, for progress. `transient` says whether trying
+// again may help.
 bool Fetch(const NaturalVoice::Download& d, const std::wstring& path, NaturalVoice::Job& job, uint64_t done,
-           std::wstring& error) {
+           std::wstring& error, bool& transient) {
+    transient = false;
     wchar_t host[256] = {}, urlPath[2048] = {};
     URL_COMPONENTS parts = {sizeof(parts)};
     parts.lpszHostName = host;
@@ -294,6 +300,7 @@ bool Fetch(const NaturalVoice::Download& d, const std::wstring& path, NaturalVoi
     if (!request.h || !WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.h, nullptr)) {
         error = L"Couldn't connect";
+        transient = true;
         util::Log(L"Natural voice: request for %s failed (%lu)", d.url, GetLastError());
         return false;
     }
@@ -302,6 +309,7 @@ bool Fetch(const NaturalVoice::Download& d, const std::wstring& path, NaturalVoi
                         &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
     if (status != 200) {
         error = util::Printf(L"The server answered %lu", status);
+        transient = status >= 500 || status == 408 || status == 429;
         util::Log(L"Natural voice: %s answered %lu", d.url, status);
         return false;
     }
@@ -323,6 +331,7 @@ bool Fetch(const NaturalVoice::Download& d, const std::wstring& path, NaturalVoi
         DWORD read = 0;
         if (!WinHttpReadData(request.h, buffer.data(), static_cast<DWORD>(buffer.size()), &read)) {
             error = L"The connection dropped";
+            transient = true;
             ok = false;
             break;
         }
@@ -331,6 +340,7 @@ bool Fetch(const NaturalVoice::Download& d, const std::wstring& path, NaturalVoi
         DWORD written = 0;
         if (received > d.size) {
             error = L"The download was damaged";
+            transient = true;
             ok = false;
         } else if (!WriteFile(file, buffer.data(), read, &written, nullptr) || written != read) {
             error = L"Couldn't save it (is the disk full?)";
@@ -345,6 +355,7 @@ bool Fetch(const NaturalVoice::Download& d, const std::wstring& path, NaturalVoi
     CloseHandle(file);
     if (ok && (received != d.size || sha.Hex() != d.sha256)) {
         error = L"The download was damaged";
+        transient = true;
         util::Log(L"Natural voice: %s didn't match its checksum", d.url);
         ok = false;
     }
@@ -395,7 +406,18 @@ void RunDownload(std::shared_ptr<NaturalVoice::Job> job) {
             job->bytes = done;
             continue;
         }
-        ok = Fetch(d, saved, *job, done, error);
+        for (size_t attempt = 0;; ++attempt) {
+            bool transient = false;
+            error.clear();
+            ok = Fetch(d, saved, *job, done, error, transient);
+            if (ok || job->cancel || !transient || attempt == std::size(kRetryDelaysMs)) break;
+            util::Log(L"Natural voice: %s; trying again", error.c_str());
+            job->bytes = done;
+            job->retrying = true;
+            PostMessageW(job->hwnd, job->message, kDownloadProgress, 0);
+            for (DWORD waited = 0; waited < kRetryDelaysMs[attempt] && !job->cancel; waited += 200) Sleep(200);
+            job->retrying = false;
+        }
         if (ok && d.member) {
             ok = Extract(saved, d.member, temp, *job);
             DeleteFileW(saved.c_str());
@@ -433,14 +455,104 @@ void NaturalVoice::Init(HWND hwnd, UINT message, std::wstring folder) {
     m_hwnd = hwnd;
     m_message = message;
     m_folder = std::move(folder);
+    if (m_voice.empty()) m_voice = voice::kDefaultVoice;
     m_installed = IsInstalled();
     // Leftovers from a session that ended mid-download or mid-render.
     if (Exists(m_folder)) {
         DeleteMatching(m_folder, L"download-*");
         DeleteMatching(m_folder + L"\\clips", L"request-*.txt");
-        DeleteMatching(m_folder + L"\\clips", L"*.tmp");
-        DeleteMatching(m_folder + L"\\clips", L"*.busy");
+        ForEachClipFolder([](const std::wstring& dir, const std::wstring&) {
+            DeleteMatching(dir, L"*.tmp");
+            DeleteMatching(dir, L"*.busy");
+        });
     }
+    RefreshFilesSize();
+}
+
+std::wstring NaturalVoice::ClipFolder() const {
+    return m_folder + L"\\clips\\" + m_voice;
+}
+
+// Calls `action` with each voice's clip folder and the voice's name.
+void NaturalVoice::ForEachClipFolder(const std::function<void(const std::wstring&, const std::wstring&)>& action) const {
+    const std::wstring clips = m_folder + L"\\clips";
+    WIN32_FIND_DATAW found;
+    HANDLE find = FindFirstFileW((clips + L"\\*").c_str(), &found);
+    if (find == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> names;
+    do {
+        const std::wstring name = found.cFileName;
+        if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            name != L"." && name != L"..")
+            names.push_back(name);
+    } while (FindNextFileW(find, &found));
+    FindClose(find);
+    for (const std::wstring& name : names) action(clips + L"\\" + name, name);
+}
+
+namespace {
+
+uint64_t FolderBytes(const std::wstring& dir) {
+    uint64_t total = 0;
+    WIN32_FIND_DATAW found;
+    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &found);
+    if (find == INVALID_HANDLE_VALUE) return 0;
+    do {
+        const std::wstring name = found.cFileName;
+        if (name == L"." || name == L"..") continue;
+        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!(found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) total += FolderBytes(dir + L"\\" + name);
+        } else {
+            total += (static_cast<uint64_t>(found.nFileSizeHigh) << 32) | found.nFileSizeLow;
+        }
+    } while (FindNextFileW(find, &found));
+    FindClose(find);
+    return total;
+}
+
+}  // namespace
+
+void NaturalVoice::RefreshFilesSize() {
+    m_filesBytes = m_folder.empty() ? 0 : FolderBytes(m_folder);
+}
+
+bool NaturalVoice::RemoveFiles() {
+    if (m_enabled || m_folder.empty()) return false;
+    // Only what this class puts there: a portable copy's Voice folder sits
+    // next to the user's own files.
+    for (const Download& d : Downloads()) DeleteFileW((m_folder + L"\\" + d.name).c_str());
+    DeleteFileW((m_folder + L"\\" + kMarkerName).c_str());
+    DeleteMatching(m_folder, L"download-*");
+    DeleteTree(m_folder + L"\\clips");
+    RemoveDirectoryW(m_folder.c_str());
+    m_installed = false;
+    m_rendered = false;
+    m_error.clear();
+    m_advice.clear();
+    RefreshFilesSize();
+    util::Log(L"Natural voice: removed its files (%llu bytes left)", static_cast<unsigned long long>(m_filesBytes));
+    return m_filesBytes == 0;
+}
+
+void NaturalVoice::SetVoice(const std::wstring& voice) {
+    const std::wstring id = voice::VoiceOrDefault(voice);
+    if (id == m_voice) return;
+    m_voice = id;
+    StopHelper();
+    m_queue.clear();
+    m_pending.clear();
+    m_rendered = false;
+    // One voice's clips at a time: the others are made again if chosen.
+    if (!m_folder.empty())
+        ForEachClipFolder([&](const std::wstring& dir, const std::wstring& name) {
+            if (name != m_voice) DeleteTree(dir);
+        });
+    RefreshFilesSize();
+}
+
+double NaturalVoice::Progress() const {
+    if (!m_job) return 0;
+    return std::min(1.0, static_cast<double>(m_job->bytes.load()) / static_cast<double>(DownloadSize()));
 }
 
 bool NaturalVoice::IsInstalled() const {
@@ -470,7 +582,8 @@ void NaturalVoice::SetEnabled(bool enabled) {
     m_error.clear();
     m_advice.clear();
     m_helperFailures = 0;
-    if (Exists(m_folder)) DeleteMatching(m_folder + L"\\clips", L"*.fail");
+    if (Exists(m_folder))
+        ForEachClipFolder([](const std::wstring& dir, const std::wstring&) { DeleteMatching(dir, L"*.fail"); });
     m_installed = IsInstalled();
     m_needsRuntime = !HasVcRuntime();
     if (m_installed || m_needsRuntime || m_job) return;
@@ -500,7 +613,8 @@ void NaturalVoice::FinishDownload() {
         util::Log(L"Natural voice: installed");
         m_installed = true;
         m_rendered = false;
-        DeleteMatching(m_folder + L"\\clips", L"*.fail");
+        ForEachClipFolder([](const std::wstring& dir, const std::wstring&) { DeleteMatching(dir, L"*.fail"); });
+        RefreshFilesSize();
     } else {
         util::Log(L"Natural voice: download failed: %s", error.c_str());
         std::wstring reason = error;
@@ -522,11 +636,12 @@ NaturalVoice::State NaturalVoice::GetState() const {
 std::wstring NaturalVoice::Status() const {
     switch (GetState()) {
         case State::Off:
-            if (m_installed) return L"Martha, an AI voice that runs on this PC, offline";
-            return L"Martha, an AI voice that runs on this PC (" + Megabytes(DownloadSize()) + L" download)";
+            if (m_installed) return L"An AI voice that runs on this PC, offline";
+            return L"An AI voice that runs on this PC (" + Megabytes(DownloadSize()) + L" download)";
         case State::NeedsRuntime:
             return L"Needs the Microsoft Visual C++ Redistributable";
         case State::Downloading: {
+            if (m_job && m_job->retrying) return L"Download interrupted. Trying again…";
             const uint64_t done = m_job ? m_job->bytes.load() : 0;
             const std::wstring total = Megabytes(DownloadSize());
             return L"Downloading… " + std::to_wstring(done / 1000000) + L" of " + total;
@@ -534,7 +649,7 @@ std::wstring NaturalVoice::Status() const {
         case State::Preparing:
             return L"Getting ready…";
         case State::Ready:
-            return L"Martha, an AI voice that runs on this PC, offline";
+            return L"An AI voice that runs on this PC, offline";
         case State::Failed:
         default:
             return m_error.empty() ? std::wstring(L"Not installed") : m_error;
@@ -565,7 +680,7 @@ bool NaturalVoice::StatusIsError() const {
 }
 
 std::wstring NaturalVoice::ClipPath(const std::wstring& phrase, const wchar_t* extension) const {
-    return m_folder + L"\\clips\\" + voice::ClipFileName(phrase) + extension;
+    return ClipFolder() + L"\\" + voice::ClipFileName(phrase) + extension;
 }
 
 bool NaturalVoice::HasClipOrFailed(const std::wstring& phrase) const {
@@ -578,7 +693,7 @@ void NaturalVoice::Prepare(const std::vector<std::wstring>& phrases) {
         std::replace(phrase.begin(), phrase.end(), L'\r', L' ');
         std::replace(phrase.begin(), phrase.end(), L'\n', L' ');
         phrase = util::Trim(phrase);
-        if (phrase.empty() || phrase == L"." || phrase.size() > 200 || m_pending.count(phrase)) continue;
+        if (phrase.empty() || phrase == L"." || phrase.size() > kMaxPhraseLength || m_pending.count(phrase)) continue;
         if (HasClipOrFailed(phrase)) continue;
         m_pending.insert(phrase);
         m_queue.push_back(phrase);
@@ -590,6 +705,7 @@ void NaturalVoice::StartHelper() {
     if (m_helper || m_queue.empty()) return;
     const std::wstring clips = m_folder + L"\\clips";
     CreateDirectoryW(clips.c_str(), nullptr);
+    CreateDirectoryW(ClipFolder().c_str(), nullptr);
     const size_t count = std::min(m_queue.size(), kMaxPhrasesPerRun);
     m_rendering.assign(m_queue.begin(), m_queue.begin() + static_cast<ptrdiff_t>(count));
     m_queue.erase(m_queue.begin(), m_queue.begin() + static_cast<ptrdiff_t>(count));
@@ -597,7 +713,8 @@ void NaturalVoice::StartHelper() {
     for (const std::wstring& phrase : m_rendering) request += Utf8(phrase) + "\n";
     const std::wstring requestPath = clips + util::Printf(L"\\request-%lu-%llu.txt", GetCurrentProcessId(), GetTickCount64());
     const std::wstring exe = util::ExePath();
-    std::wstring command = L"\"" + exe + L"\" --voice-render \"" + m_folder + L"\" \"" + requestPath + L"\"";
+    std::wstring command =
+        L"\"" + exe + L"\" --voice-render \"" + m_folder + L"\" " + m_voice + L" \"" + requestPath + L"\"";
     STARTUPINFOW si = {sizeof(si)};
     si.dwFlags = STARTF_FORCEOFFFEEDBACK;  // no "working in background" cursor
     PROCESS_INFORMATION pi = {};
@@ -653,6 +770,7 @@ void NaturalVoice::OnHelperExit() {
     m_rendering.clear();
     for (const std::wstring& phrase : rendering) m_pending.erase(phrase);
     util::Log(L"Natural voice: helper finished (%lu)", code);
+    RefreshFilesSize();
 
     auto damaged = [&](const wchar_t* error, const wchar_t* advice) {
         // Make "turn it on again" download a fresh copy.
@@ -748,35 +866,91 @@ NaturalVoice::Event NaturalVoice::OnMessage(WPARAM wp, LPARAM) {
     }
 }
 
+std::wstring NaturalVoice::Sentence(const std::vector<std::wstring>& parts) {
+    std::wstring text;
+    for (const std::wstring& raw : parts) {
+        const std::wstring part = util::Trim(raw);
+        if (part.empty()) continue;
+        if (part == L".") {
+            if (!text.empty() && text.back() != L'.') text += L'.';
+            continue;
+        }
+        if (!text.empty()) text += L' ';
+        text += part;
+    }
+    return text;
+}
+
+namespace {
+
+// The parts that are words, not pauses.
+size_t CountWords(const std::vector<std::wstring>& parts) {
+    size_t words = 0;
+    for (const std::wstring& raw : parts) {
+        const std::wstring part = util::Trim(raw);
+        if (!part.empty() && part != L".") ++words;
+    }
+    return words;
+}
+
+}  // namespace
+
+bool NaturalVoice::ReadClip(const std::wstring& phrase, std::vector<int16_t>& pcm) {
+    std::string bytes;
+    int rate = 0;
+    const std::wstring path = ClipPath(phrase, L".wav");
+    if (!voice::ReadWholeFile(path, bytes)) return false;
+    if (voice::ReadWavPcm(bytes, pcm, rate) && rate == voice::kSampleRate) return true;
+    DeleteFileW(path.c_str());  // damaged: make it again
+    return false;
+}
+
+bool NaturalVoice::CanSay(const std::vector<std::wstring>& parts) const {
+    if (GetState() != State::Ready && GetState() != State::Preparing) return false;
+    const std::wstring sentence = Sentence(parts);
+    if (sentence.empty()) return false;
+    if (CountWords(parts) > 1 && Exists(ClipPath(sentence, L".wav"))) return true;
+    for (const std::wstring& raw : parts) {
+        const std::wstring part = util::Trim(raw);
+        if (!part.empty() && part != L"." && !Exists(ClipPath(part, L".wav"))) return false;
+    }
+    return true;
+}
+
 bool NaturalVoice::Assemble(const std::vector<std::wstring>& parts, std::vector<BYTE>& wav, ULONGLONG& milliseconds) {
     if (GetState() != State::Ready && GetState() != State::Preparing) return false;
     std::vector<int16_t> pcm;
-    std::vector<std::wstring> missing;
-    bool pause = false;  // a sentence pause is due before the next part
-    for (const std::wstring& raw : parts) {
-        const std::wstring part = util::Trim(raw);
-        if (part == L".") {
-            pause = true;
-            continue;
-        }
-        if (part.empty()) continue;
-        std::string bytes;
-        std::vector<int16_t> clip;
-        int rate = 0;
-        const std::wstring path = ClipPath(part, L".wav");
-        const bool read = voice::ReadWholeFile(path, bytes);
-        if (!read || !voice::ReadWavPcm(bytes, clip, rate) || rate != voice::kSampleRate) {
-            if (read) DeleteFileW(path.c_str());  // damaged: make it again
-            missing.push_back(part);
-            continue;
-        }
-        if (!pcm.empty()) pcm.insert(pcm.end(), static_cast<size_t>(pause ? kSentenceSamples : kGapSamples), 0);
-        pause = false;
-        pcm.insert(pcm.end(), clip.begin(), clip.end());
+    // Several parts read as one sentence once it has a clip of its own:
+    // clips joined end to end restart their intonation at every join.
+    std::wstring sentence;
+    if (CountWords(parts) > 1) {
+        sentence = Sentence(parts);
+        if (sentence.size() > kMaxPhraseLength) sentence.clear();
     }
-    if (!missing.empty()) {
+    if (sentence.empty() || !ReadClip(sentence, pcm)) {
+        pcm.clear();
+        std::vector<std::wstring> missing;
+        bool pause = false;  // a sentence pause is due before the next part
+        for (const std::wstring& raw : parts) {
+            const std::wstring part = util::Trim(raw);
+            if (part == L".") {
+                pause = true;
+                continue;
+            }
+            if (part.empty()) continue;
+            std::vector<int16_t> clip;
+            if (!ReadClip(part, clip)) {
+                missing.push_back(part);
+                continue;
+            }
+            if (!pcm.empty()) pcm.insert(pcm.end(), static_cast<size_t>(pause ? kSentenceSamples : kGapSamples), 0);
+            pause = false;
+            pcm.insert(pcm.end(), clip.begin(), clip.end());
+        }
+        // The parts first, so the next time can at least be joined.
+        if (!sentence.empty()) missing.push_back(sentence);
         Prepare(missing);
-        return false;
+        if (missing.size() > (sentence.empty() ? 0u : 1u)) return false;
     }
     if (pcm.empty()) return false;
     const std::string file = voice::MakeWav(pcm, voice::kSampleRate);

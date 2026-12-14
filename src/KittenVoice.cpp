@@ -19,6 +19,14 @@ constexpr int64_t kEndToken = 10;
 constexpr size_t kMaxPhonemes = 350;  // longer text is spoken in pieces
 constexpr double kChunkGap = 0.15;    // seconds between pieces
 constexpr float kPeak = 0.89f;
+constexpr float kLoudness = 0.0891f;  // -21 dBFS: Windows' voice is about -20, the chimes -23
+constexpr float kMaxGain = 8.0f;      // quieter than this is near silence, not speech
+
+constexpr VoiceInfo kVoices[] = {
+    {L"danny", L"Danny"}, {L"edith", L"Edith"}, {L"eleanor", L"Eleanor"}, {L"grace", L"Grace"},
+    {L"iris", L"Iris"},   {L"martha", L"Martha"}, {L"max", L"Max"},     {L"otis", L"Otis"},
+    {L"serena", L"Serena"}, {L"vincent", L"Vincent"},
+};
 
 std::string Utf8(std::wstring_view text) {
     if (text.empty()) return {};
@@ -78,7 +86,7 @@ public:
         // onnxruntime.dll stays loaded: the process exits right after.
     }
 
-    HelperExit Load(const std::wstring& dir) {
+    HelperExit Load(const std::wstring& dir, const std::wstring& voice) {
         std::wstring error;
         if (!m_pronouncer.Load(dir, &error)) return HelperExit::TextDataFailed;
 
@@ -109,9 +117,11 @@ public:
         if (!Check(m_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &m_memory))) return HelperExit::ModelFailed;
 
         std::string bytes;
+        std::string_view npy;
         std::vector<size_t> shape;
-        if (!ReadWholeFile(dir + L"\\" + kVoiceName + L".npy", bytes) || !ParseNpy(bytes, m_styles, shape) ||
-            shape.size() != 2 || shape[1] != 256 || shape[0] == 0 || m_styles.size() / 256 != shape[0])
+        if (!ReadWholeFile(dir + L"\\voices_en.npz", bytes) || !ReadStoredZipMember(bytes, Utf8(voice) + ".npy", npy) ||
+            !ParseNpy(npy, m_styles, shape) || shape.size() != 2 || shape[1] != 256 || shape[0] == 0 ||
+            m_styles.size() / 256 != shape[0])
             return HelperExit::ModelFailed;
         m_styleRows = shape[0];
         return HelperExit::Ok;
@@ -216,16 +226,17 @@ private:
     size_t m_styleRows = 0;
 };
 
-int RenderClips(const std::wstring& dir, const std::wstring& requestPath) {
+int RenderClips(const std::wstring& dir, const std::wstring& voice, const std::wstring& requestPath) {
     std::string request;
     const bool haveRequest = ReadWholeFile(requestPath, request);
     DeleteFileW(requestPath.c_str());
-    if (!haveRequest) return static_cast<int>(HelperExit::BadArguments);
+    if (!haveRequest || VoiceOrDefault(voice) != voice) return static_cast<int>(HelperExit::BadArguments);
 
     Synthesizer synth;
-    if (const HelperExit loaded = synth.Load(dir); loaded != HelperExit::Ok) return static_cast<int>(loaded);
+    if (const HelperExit loaded = synth.Load(dir, voice); loaded != HelperExit::Ok) return static_cast<int>(loaded);
 
-    const std::wstring clips = dir + L"\\clips";
+    const std::wstring clips = dir + L"\\clips\\" + voice;
+    CreateDirectoryW((dir + L"\\clips").c_str(), nullptr);
     CreateDirectoryW(clips.c_str(), nullptr);
     for (const std::string& line : Lines(request)) {
         const std::wstring text = Wide(line);
@@ -252,6 +263,22 @@ int WritePhonemes(const std::wstring& dir, const std::wstring& inPath, const std
 }
 
 }  // namespace
+
+std::span<const VoiceInfo> Voices() {
+    return kVoices;
+}
+
+std::wstring VoiceOrDefault(std::wstring_view id) {
+    for (const VoiceInfo& v : kVoices)
+        if (id == v.id) return v.id;
+    return kDefaultVoice;
+}
+
+const wchar_t* VoiceLabel(std::wstring_view id) {
+    for (const VoiceInfo& v : kVoices)
+        if (id == v.id) return v.label;
+    return L"Martha";
+}
 
 std::wstring ClipFileName(std::wstring_view text) {
     // FNV-1a 64 over a version tag and the UTF-8 text.
@@ -364,6 +391,43 @@ bool ParseNpy(std::string_view bytes, std::vector<float>& data, std::vector<size
     return true;
 }
 
+bool ReadStoredZipMember(std::string_view zip, std::string_view name, std::string_view& member) {
+    auto u16 = [&](size_t at) {
+        return static_cast<uint32_t>(static_cast<unsigned char>(zip[at]) | (static_cast<unsigned char>(zip[at + 1]) << 8));
+    };
+    auto u32 = [&](size_t at) { return u16(at) | (u16(at + 2) << 16); };
+    if (zip.size() < 22) return false;
+    // The end-of-archive record: the last 22 bytes, unless a comment follows it.
+    size_t end = std::string_view::npos;
+    const size_t lowest = zip.size() - 22 > 0xFFFF ? zip.size() - 22 - 0xFFFF : 0;
+    for (size_t p = zip.size() - 22;; --p) {
+        if (u32(p) == 0x06054b50) {
+            end = p;
+            break;
+        }
+        if (p == lowest) break;
+    }
+    if (end == std::string_view::npos) return false;
+    const uint32_t entries = u16(end + 10);
+    size_t p = u32(end + 16);
+    for (uint32_t i = 0; i < entries; ++i) {
+        if (p > zip.size() || zip.size() - p < 46 || u32(p) != 0x02014b50) return false;
+        const uint32_t method = u16(p + 10), packed = u32(p + 20), size = u32(p + 24);
+        const size_t nameLength = u16(p + 28), extra = u16(p + 30), comment = u16(p + 32), local = u32(p + 42);
+        if (zip.size() - p - 46 < nameLength) return false;
+        if (zip.substr(p + 46, nameLength) == name) {
+            if (method != 0 || packed != size) return false;  // stored only
+            if (local > zip.size() || zip.size() - local < 30 || u32(local) != 0x04034b50) return false;
+            const size_t start = local + 30 + u16(local + 26) + u16(local + 28);
+            if (start > zip.size() || zip.size() - start < size) return false;
+            member = zip.substr(start, size);
+            return true;
+        }
+        p += 46 + nameLength + extra + comment;
+    }
+    return false;
+}
+
 std::vector<float> TrimChunk(std::vector<float> w, const std::vector<int64_t>& durations, bool keepStart) {
     for (float& s : w) s = std::clamp(s, -1.0f, 1.0f);
     if (!durations.empty()) {
@@ -389,10 +453,36 @@ std::vector<float> TrimChunk(std::vector<float> w, const std::vector<int64_t>& d
     return w;
 }
 
+float Loudness(const std::vector<float>& audio) {
+    constexpr size_t kBlock = kSampleRate / 50;
+    std::vector<double> energy;
+    for (size_t i = 0; i + kBlock <= audio.size(); i += kBlock) {
+        double sum = 0;
+        for (size_t j = i; j < i + kBlock; ++j) sum += static_cast<double>(audio[j]) * audio[j];
+        energy.push_back(sum / kBlock);
+    }
+    if (energy.empty()) {  // shorter than a block
+        double sum = 0;
+        for (float s : audio) sum += static_cast<double>(s) * s;
+        return audio.empty() ? 0.0f : static_cast<float>(std::sqrt(sum / static_cast<double>(audio.size())));
+    }
+    // Blocks within 30 dB of the loudest are speech; the rest are pauses.
+    const double gate = *std::max_element(energy.begin(), energy.end()) * 1e-3;
+    double sum = 0;
+    size_t count = 0;
+    for (double e : energy) {
+        if (e < gate) continue;
+        sum += e;
+        ++count;
+    }
+    return count ? static_cast<float>(std::sqrt(sum / static_cast<double>(count))) : 0.0f;
+}
+
 std::vector<int16_t> ToPcm(const std::vector<float>& audio) {
     float peak = 0;
     for (float s : audio) peak = std::max(peak, std::fabs(s));
-    const float gain = peak > 1e-4f ? std::min(kPeak / peak, 4.0f) : 1.0f;
+    const float loudness = Loudness(audio);
+    const float gain = peak > 1e-4f && loudness > 1e-5f ? std::min({kLoudness / loudness, kPeak / peak, kMaxGain}) : 1.0f;
     std::vector<int16_t> pcm(audio.size());
     for (size_t i = 0; i < audio.size(); ++i)
         pcm[i] = static_cast<int16_t>(std::lround(std::clamp(audio[i] * gain, -1.0f, 1.0f) * 32767.0f));
@@ -405,8 +495,8 @@ int RunHelper(const std::vector<std::wstring>& args) {
     // not show a message box that keeps it waiting.
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     if (args[0] == L"--voice-render") {
-        if (args.size() != 3) return static_cast<int>(HelperExit::BadArguments);
-        return RenderClips(args[1], args[2]);
+        if (args.size() != 4) return static_cast<int>(HelperExit::BadArguments);
+        return RenderClips(args[1], args[2], args[3]);
     }
     if (args[0] == L"--voice-phonemes") {
         if (args.size() != 4) return static_cast<int>(HelperExit::BadArguments);

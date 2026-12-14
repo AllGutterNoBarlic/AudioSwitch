@@ -13,6 +13,8 @@
 #include "Util.h"
 #include "Voice.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -164,6 +166,7 @@ void TestSettingsRoundTrip() {
     s.overlay = OverlayMode::Top;
     s.switchCommunications = false;
     s.naturalVoice = true;
+    s.naturalVoiceName = L"otis";
     CHECK(store.Save(s));
     CHECK(store.Exists());
 
@@ -181,6 +184,7 @@ void TestSettingsRoundTrip() {
     CHECK(l.overlay == OverlayMode::Top);
     CHECK(l.switchCommunications == false);
     CHECK(l.naturalVoice);
+    CHECK(l.naturalVoiceName == L"otis");
 
     // A cleared hold shortcut stays cleared (it is not replaced by the default).
     s.holdHotkey = {};
@@ -421,8 +425,84 @@ void TestVoiceFiles() {
     CHECK(trimmed.size() == 600);
     CHECK(trimmed.front() == 0.0f && trimmed.back() == 0.0f && trimmed[300] == 0.5f);
     CHECK(voice::TrimChunk(wave, {2, 3, 5}, false).size() == 500);
-    const std::vector<int16_t> loud = voice::ToPcm({0.1f, -0.5f});
-    CHECK(loud.size() == 2 && loud[1] == -29163);  // peak scaled to 0.89
+    // Every clip comes out as loud as the others, whatever the model made.
+    auto tone = [](float amplitude, float spike) {
+        std::vector<float> audio(24000);
+        for (size_t i = 0; i < audio.size(); ++i) audio[i] = amplitude * std::sin(static_cast<float>(i) * 0.0576f);
+        audio[12000] = spike;
+        return audio;
+    };
+    auto rms = [](const std::vector<int16_t>& pcm) {
+        double sum = 0;
+        for (int16_t v : pcm) sum += static_cast<double>(v) * v;
+        return std::sqrt(sum / static_cast<double>(pcm.size()));
+    };
+    const double quiet = rms(voice::ToPcm(tone(0.05f, 0))), loud = rms(voice::ToPcm(tone(0.4f, 0)));
+    CHECK(std::fabs(quiet - 2920) < 30 && std::fabs(loud - 2920) < 30);  // -21 dBFS
+    std::vector<int16_t> spiky = voice::ToPcm(tone(0.02f, 0.9f));         // peaks stay under 0.89
+    CHECK(std::abs(*std::max_element(spiky.begin(), spiky.end()) - 29163) <= 1);
+    CHECK(voice::ToPcm(std::vector<float>(100, 0.0f)) == std::vector<int16_t>(100, 0));
+
+    // A voice inside numpy's .npz: a zip archive of stored (uncompressed) files.
+    auto storedZip = [](const std::vector<std::pair<std::string, std::string>>& files) {
+        std::string zip, central;
+        auto put16 = [](std::string& out, size_t v) {
+            out += static_cast<char>(v & 0xFF);
+            out += static_cast<char>((v >> 8) & 0xFF);
+        };
+        auto put32 = [&](std::string& out, size_t v) {
+            put16(out, v & 0xFFFF);
+            put16(out, (v >> 16) & 0xFFFF);
+        };
+        for (const auto& [name, data] : files) {
+            const size_t offset = zip.size();
+            put32(zip, 0x04034b50);
+            for (int i = 0; i < 5; ++i) put16(zip, 0);  // version, flags, method, time, date
+            put32(zip, 0);                              // CRC: not checked
+            put32(zip, data.size());
+            put32(zip, data.size());
+            put16(zip, name.size());
+            put16(zip, 0);
+            zip += name + data;
+            put32(central, 0x02014b50);
+            for (int i = 0; i < 6; ++i) put16(central, 0);  // versions, flags, method, time, date
+            put32(central, 0);
+            put32(central, data.size());
+            put32(central, data.size());
+            put16(central, name.size());
+            for (int i = 0; i < 4; ++i) put16(central, 0);  // extra, comment, disk, attributes
+            put32(central, 0);
+            put32(central, offset);
+            central += name;
+        }
+        const size_t start = zip.size();
+        zip += central;
+        put32(zip, 0x06054b50);
+        put16(zip, 0);
+        put16(zip, 0);
+        put16(zip, files.size());
+        put16(zip, files.size());
+        put32(zip, central.size());
+        put32(zip, start);
+        put16(zip, 0);
+        return zip;
+    };
+    const std::string npz = storedZip({{"eleanor.npy", "hello"}, {"martha.npy", npy}});
+    std::string_view member;
+    CHECK(voice::ReadStoredZipMember(npz, "martha.npy", member) && member == npy);
+    CHECK(voice::ReadStoredZipMember(npz, "eleanor.npy", member) && member == "hello");
+    CHECK(!voice::ReadStoredZipMember(npz, "otis.npy", member));
+    CHECK(!voice::ReadStoredZipMember(npz.substr(0, npz.size() - 30), "martha.npy", member));
+    std::string packed = npz;
+    // The last directory entry (46 bytes and its name) sits before the 22-byte end record;
+    // its method is 10 bytes in. Mark it "deflated".
+    packed[npz.size() - 22 - (46 + std::strlen("martha.npy")) + 10] = 8;
+    CHECK(!voice::ReadStoredZipMember(packed, "martha.npy", member));
+    CHECK(voice::ReadStoredZipMember(packed, "eleanor.npy", member));
+
+    CHECK(voice::Voices().size() == 10);
+    CHECK(voice::VoiceOrDefault(L"otis") == L"otis" && voice::VoiceOrDefault(L"nobody") == L"martha");
+    CHECK(std::wstring(voice::VoiceLabel(L"eleanor")) == L"Eleanor");
 
     CHECK(voice::ClipFileName(L"Speakers") == L"8512e196411e6bfa");
     CHECK(voice::ClipFileName(L"Arctis Nova 7P") == L"8e177bbf465e8add");
@@ -445,12 +525,13 @@ void TestNaturalVoiceClips() {
     }
     CHECK(total == NaturalVoice::DownloadSize() && total > 40000000);
 
-    // An installed voice folder with three clips.
+    // An installed voice folder with three of Martha's clips.
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
     const std::wstring folder = std::wstring(temp) + L"AudioSwitchTests-voice";
-    const std::wstring clips = folder + L"\\clips";
+    const std::wstring clips = folder + L"\\clips\\martha";
     CreateDirectoryW(folder.c_str(), nullptr);
+    CreateDirectoryW((folder + L"\\clips").c_str(), nullptr);
     CreateDirectoryW(clips.c_str(), nullptr);
     auto write = [](const std::wstring& path, const std::string& bytes) {
         HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -458,22 +539,24 @@ void TestNaturalVoiceClips() {
         WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
         CloseHandle(file);
     };
+    auto exists = [](const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    auto clip = [&](const wchar_t* text, const wchar_t* extension) { return clips + L"\\" + voice::ClipFileName(text) + extension; };
     for (const NaturalVoice::Download& d : NaturalVoice::Downloads()) write(folder + L"\\" + d.name, "x");
     write(folder + L"\\" + NaturalVoice::MarkerName(), NaturalVoice::MarkerText());
-    write(clips + L"\\" + voice::ClipFileName(L"Speakers") + L".wav", voice::MakeWav(std::vector<int16_t>(2400, 7), 24000));
-    write(clips + L"\\" + voice::ClipFileName(L"and") + L".wav", voice::MakeWav(std::vector<int16_t>(1200, 7), 24000));
-    write(clips + L"\\" + voice::ClipFileName(L"Headset") + L".wav", voice::MakeWav(std::vector<int16_t>(2400, 7), 24000));
-    const std::wstring broken = clips + L"\\" + voice::ClipFileName(L"Broken") + L".fail";
-    write(broken, "");
+    write(clip(L"Speakers", L".wav"), voice::MakeWav(std::vector<int16_t>(2400, 7), 24000));
+    write(clip(L"and", L".wav"), voice::MakeWav(std::vector<int16_t>(1200, 7), 24000));
+    write(clip(L"Headset", L".wav"), voice::MakeWav(std::vector<int16_t>(2400, 7), 24000));
+    write(clip(L"Broken", L".fail"), "");
 
     {
         NaturalVoice natural;
         natural.Init(nullptr, 0, folder);
-        CHECK(natural.IsInstalled());
+        CHECK(natural.IsInstalled() && natural.Voice() == L"martha" && natural.FilesSize() > 0);
         CHECK(natural.GetState() == NaturalVoice::State::Off);
         natural.SetEnabled(true);
-        CHECK(GetFileAttributesW(broken.c_str()) == INVALID_FILE_ATTRIBUTES);  // turning it on retries failures
-        write(broken, "");
+        CHECK(!exists(clip(L"Broken", L".fail")));  // turning it on retries failures
+        // Phrases that "failed", so nothing here starts the helper.
+        for (const wchar_t* text : {L"Broken", L"Speakers and Headset", L"Speakers. Headset"}) write(clip(text, L".fail"), "");
         if (natural.GetState() == NaturalVoice::State::NeedsRuntime) {
             std::printf("  (no Visual C++ runtime here: clip assembly not tested)\n");
         } else {
@@ -482,32 +565,47 @@ void TestNaturalVoiceClips() {
             ULONGLONG ms = 0;
             std::vector<int16_t> samples;
             int rate = 0;
+            CHECK(natural.CanSay({L"Speakers", L"and", L"Headset"}) && !natural.CanSay({L"Speakers", L"Missing"}));
             CHECK(natural.Assemble({L"Speakers", L"and", L"Headset"}, wav, ms));
             CHECK(voice::ReadWavPcm(std::string(wav.begin(), wav.end()), samples, rate));
             CHECK(samples.size() == 2400 + 1440 + 1200 + 1440 + 2400 && ms == samples.size() / 24);
             CHECK(natural.Assemble({L"Speakers", L".", L"Headset"}, wav, ms));
             CHECK(voice::ReadWavPcm(std::string(wav.begin(), wav.end()), samples, rate));
             CHECK(samples.size() == 2400 + 7200 + 2400);
+            // Once the sentence has a clip of its own, it's said in one go.
+            write(clip(L"Speakers and Headset", L".wav"), voice::MakeWav(std::vector<int16_t>(5000, 7), 24000));
+            CHECK(natural.Assemble({L"Speakers", L"and", L"Headset"}, wav, ms));
+            CHECK(voice::ReadWavPcm(std::string(wav.begin(), wav.end()), samples, rate) && samples.size() == 5000);
             // A phrase that failed to render isn't tried again: Windows' voice says it.
             CHECK(!natural.Assemble({L"Broken"}, wav, ms));
             CHECK(!natural.IsRendering());
+            // A damaged clip is thrown away and made again (the helper this
+            // starts is the test exe, which exits at once).
+            write(clip(L"Headset", L".wav"), "RIFF");
+            CHECK(!natural.Assemble({L"Headset"}, wav, ms) && !exists(clip(L"Headset", L".wav")));
+            CHECK(natural.IsRendering());
         }
         natural.SetEnabled(false);
         CHECK(natural.GetState() == NaturalVoice::State::Off);
+
+        // Another voice: the first one's clips go.
+        CreateDirectoryW((folder + L"\\clips\\otis").c_str(), nullptr);
+        natural.SetVoice(L"otis");
+        CHECK(natural.Voice() == L"otis" && !exists(clips) && exists(folder + L"\\clips\\otis"));
+        natural.SetVoice(L"nobody");
+        CHECK(natural.Voice() == L"martha" && !exists(folder + L"\\clips\\otis"));
+
+        // Deleting its files: only while it's off, and then all of them.
+        natural.SetEnabled(true);
+        CHECK(!natural.RemoveFiles() && natural.IsInstalled());
+        natural.SetEnabled(false);
+        CHECK(natural.RemoveFiles() && natural.FilesSize() == 0 && !natural.IsInstalled() && !exists(folder));
+        CHECK(natural.GetState() == NaturalVoice::State::Off);
         natural.Shutdown();
     }
-    DeleteFileW((folder + L"\\" + NaturalVoice::MarkerName()).c_str());
-    NaturalVoice missing;
-    missing.Init(nullptr, 0, folder);
-    CHECK(!missing.IsInstalled());
-
-    // Clean up.
+    // In case a check above failed.
     for (const NaturalVoice::Download& d : NaturalVoice::Downloads()) DeleteFileW((folder + L"\\" + d.name).c_str());
-    for (const wchar_t* name : {L"Speakers", L"and", L"Headset"})
-        DeleteFileW((clips + L"\\" + voice::ClipFileName(name) + L".wav").c_str());
-    DeleteFileW(broken.c_str());
-    RemoveDirectoryW(clips.c_str());
-    RemoveDirectoryW(folder.c_str());
+    DeleteFileW((folder + L"\\" + NaturalVoice::MarkerName()).c_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -629,6 +727,9 @@ void TestVoice() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    // Started as a natural voice helper by a test that went wrong: don't run
+    // the tests again inside it.
+    if (argc > 1 && std::wcsncmp(argv[1], L"--voice-", 8) == 0) return 2;
     bool voice = true;
     for (int i = 1; i < argc; ++i) {
         if (std::wcscmp(argv[i], L"--no-voice") == 0) voice = false;

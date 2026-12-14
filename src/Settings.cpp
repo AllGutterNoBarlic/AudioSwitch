@@ -1,5 +1,6 @@
 #include "Settings.h"
 
+#include "KittenVoice.h"
 #include "Util.h"
 
 #include <shlobj.h>
@@ -165,6 +166,7 @@ Settings SettingsStore::Load() const {
     if (sound == L"speech") s.sound = SoundMode::Speech;
     else if (sound == L"off") s.sound = SoundMode::Off;
     s.naturalVoice = ini.Bool(L"Feedback", L"NaturalVoice", false);
+    s.naturalVoiceName = voice::VoiceOrDefault(util::ToLower(util::Trim(ini.Str(L"Feedback", L"NaturalVoiceName"))));
 
     std::wstring overlay = util::ToLower(ini.Str(L"Feedback", L"Overlay"));
     if (overlay == L"top") s.overlay = OverlayMode::Top;
@@ -196,6 +198,7 @@ bool SettingsStore::Save(const Settings& s) const {
     text += L"\r\n[Feedback]\r\n";
     text += L"Sound=" + ToString(s.sound) + L"\r\n";
     text += std::wstring(L"NaturalVoice=") + (s.naturalVoice ? L"1" : L"0") + L"\r\n";
+    text += L"NaturalVoiceName=" + s.naturalVoiceName + L"\r\n";
     text += L"Overlay=" + ToString(s.overlay) + L"\r\n";
     text += std::wstring(L"SwitchCommunications=") + (s.switchCommunications ? L"1" : L"0") + L"\r\n";
     text += L"\r\n[Nicknames]\r\n";

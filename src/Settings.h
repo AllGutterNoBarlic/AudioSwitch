@@ -28,6 +28,7 @@ struct Settings {
     SoundMode sound = SoundMode::Chime;
     // Say names with the downloaded natural voice instead of Windows' voice.
     bool naturalVoice = false;
+    std::wstring naturalVoiceName = L"martha";  // one of voice::Voices()
     OverlayMode overlay = OverlayMode::Bottom;
     bool switchCommunications = true;
 

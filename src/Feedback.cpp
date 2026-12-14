@@ -90,18 +90,7 @@ void Feedback::Play(Chime chime) {
 }
 
 std::wstring Feedback::JoinSpoken(const std::vector<std::wstring>& parts) {
-    std::wstring text;
-    for (const std::wstring& raw : parts) {
-        const std::wstring part = util::Trim(raw);
-        if (part.empty()) continue;
-        if (part == L".") {
-            if (!text.empty() && text.back() != L'.') text += L'.';
-            continue;
-        }
-        if (!text.empty()) text += L' ';
-        text += part;
-    }
-    return text;
+    return NaturalVoice::Sentence(parts);
 }
 
 void Feedback::StopClip() {

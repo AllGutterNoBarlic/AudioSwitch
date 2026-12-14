@@ -1093,10 +1093,14 @@ void App::PreviewSound(SoundMode mode) {
     if (mode == SoundMode::Chime) {
         m_feedback.Play(Chime::Output);
     } else if (mode == SoundMode::Speech) {
-        const AudioDevice* output = FindActive(Flow::Output, m_defaultOutput);
-        m_feedback.Speak({output ? DisplayName(*output, Flow::Output) : std::wstring(L"No playback device")});
+        m_feedback.Speak({PreviewPhrase()});
         ScheduleIdle();  // releases the text-to-speech engine later
     }
+}
+
+std::wstring App::PreviewPhrase() const {
+    const AudioDevice* output = FindActive(Flow::Output, m_defaultOutput);
+    return output ? DisplayName(*output, Flow::Output) : std::wstring(L"No playback device");
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,28 +1124,44 @@ std::wstring App::NaturalVoiceFolder() const {
 void App::UpdateNaturalVoice(bool preview) {
     const bool on = m_settings.sound == SoundMode::Speech && m_settings.naturalVoice;
     const bool wasOn = m_naturalVoice.Enabled();
+    const std::wstring before = m_naturalVoice.Voice();
+    m_naturalVoice.SetVoice(m_settings.naturalVoiceName);
     m_naturalVoice.SetEnabled(on);
     m_naturalVoiceState = m_naturalVoice.GetState();
-    if (!on) m_previewNaturalVoice = false;
-    if (!on || wasOn) return;
+    if (!on) {
+        m_previewNaturalVoice = false;
+        return;
+    }
+    if (wasOn && before == m_naturalVoice.Voice()) return;
     PrepareNaturalVoice();
-    // Turned on in Settings: say the playback device's name in the new voice,
-    // now if its clip is ready, otherwise once it is.
+    // Turned on or another voice chosen in Settings: say the playback
+    // device's name in it, now if its clip is ready, otherwise once it is.
     if (preview) m_previewNaturalVoice = true;
     PreviewNaturalVoiceIfReady();
 }
 
 void App::PreviewNaturalVoiceIfReady() {
-    if (!m_previewNaturalVoice || m_naturalVoice.IsRendering()) return;
+    if (!m_previewNaturalVoice) return;
     const NaturalVoice::State state = m_naturalVoice.GetState();
     if (state == NaturalVoice::State::Downloading) return;
+    const bool working = state == NaturalVoice::State::Ready || state == NaturalVoice::State::Preparing;
+    if (working && !m_naturalVoice.CanSay({PreviewPhrase()}) && m_naturalVoice.IsRendering()) return;  // coming
     m_previewNaturalVoice = false;
-    if (state == NaturalVoice::State::Ready && m_settingsWindow) PreviewSound(SoundMode::Speech);
+    if (working && m_settingsWindow && m_naturalVoice.CanSay({PreviewPhrase()})) PreviewSound(SoundMode::Speech);
+}
+
+void App::RemoveNaturalVoice() {
+    if (m_naturalVoice.Enabled()) return;
+    m_naturalVoice.RemoveFiles();
+    m_naturalVoiceState = m_naturalVoice.GetState();
+    if (m_settingsWindow) m_settingsWindow->Refresh();
 }
 
 void App::PrepareNaturalVoice() {
     if (!m_naturalVoice.Enabled()) return;
-    // Everything Report() and PreviewSound() can say: device names first.
+    // What Settings plays when the voice changes, on its own so it's ready in
+    // about a second; then everything Report() can say, device names first.
+    m_naturalVoice.Prepare({PreviewPhrase()});
     std::vector<std::wstring> phrases;
     for (const auto& d : m_outputs) phrases.push_back(DisplayName(d, Flow::Output));
     for (const auto& d : m_inputs) phrases.push_back(DisplayName(d, Flow::Input));
@@ -1213,7 +1233,7 @@ bool App::ApplySettings(const Settings& settings, std::wstring& error) {
         EnsureVoice(false);  // Settings shows any problem itself
         ScheduleIdle();
     }
-    UpdateNaturalVoice(settings.naturalVoice && !old.naturalVoice);
+    UpdateNaturalVoice((settings.naturalVoice && !old.naturalVoice) || settings.naturalVoiceName != old.naturalVoiceName);
     if (old.nicknames != settings.nicknames) PrepareNaturalVoice();  // a renamed device says its new name
     m_overlay.SetPlacement(m_settings.overlay);
     UpdateTray(true);

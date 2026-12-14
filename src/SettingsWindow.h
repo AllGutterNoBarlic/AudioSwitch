@@ -34,7 +34,7 @@ private:
 
     // Something that can be hovered, clicked or focused, or text a screen
     // reader reads (Heading, Note).
-    enum class Kind { None, Device, Rename, Hotkey, Toggle, Field, Segment, Link, WelcomeClose, Heading, Note };
+    enum class Kind { None, Device, Rename, Hotkey, Toggle, Field, Segment, Link, WelcomeClose, Heading, Note, Choice };
     struct Target {
         Kind kind = Kind::None;
         int a = 0;  // which control (device list: 0 playback, 1 microphone); text: its number
@@ -118,6 +118,7 @@ private:
     bool Apply(const std::function<void(Settings&)>& change, std::wstring* errorSlot);
     void ToggleDevice(int flow, int index);
     void FlipToggle(int which);
+    void ChooseVoice();  // the voice menu; may run a message loop that closes this window
     void SelectSegment(int which, int option);
     void SetHotkey(int which, const Hotkey& key);
     void Activate(const Target& target, bool fromKeyboard);
@@ -174,6 +175,8 @@ private:
                   D2D1_COLOR_F descriptionColor, bool enabled);
     void HotkeyControl(ID2D1RenderTarget* rt, int which, float right, float cy);
     void ToggleControl(ID2D1RenderTarget* rt, int which, bool on, float right, float cy);
+    void ChoiceControl(ID2D1RenderTarget* rt, float right, float cy);
+    float LinkCaption(ID2D1RenderTarget* rt, const std::wstring& text, const Target& target, float left, float y);
     void FieldControl(ID2D1RenderTarget* rt, int which, const std::wstring& text, bool enabled, float right,
                       float cy);
     void SegmentControl(ID2D1RenderTarget* rt, int which, int selected, float right, float cy);

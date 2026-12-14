@@ -43,6 +43,8 @@ public:
     const std::wstring& HotkeyError() const { return m_hotkeyError; }
     // Plays what a switch will sound like with this sound setting.
     void PreviewSound(SoundMode mode);
+    // Deletes the natural voice's downloaded files, while it's turned off.
+    void RemoveNaturalVoice();
     // The natural voice's progress and problems, for Settings.
     const NaturalVoice& GetNaturalVoice() const { return m_naturalVoice; }
     // Checks and applies new settings. On failure nothing changes and
@@ -110,6 +112,7 @@ private:
     void UpdateNaturalVoice(bool preview);  // on or off to match the settings
     void PrepareNaturalVoice();             // renders clips for names it may say
     void PreviewNaturalVoiceIfReady();
+    std::wstring PreviewPhrase() const;  // what PreviewSound says
     void OnNaturalVoiceMessage(WPARAM wp, LPARAM lp);
 
     // Voice

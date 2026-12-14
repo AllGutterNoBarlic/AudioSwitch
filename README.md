@@ -12,7 +12,7 @@ AudioSwitch is a single small program with nothing to install. It sits in the no
 - **Visual and audible confirmation.** The panel appears on the screen you're working on and follows your Windows light/dark theme and accent color. You get a chime, the device name read aloud, or silence.
 - **Made for two devices.** Pick the two (or more) devices you switch between, and "switch" moves to the next one. If you pick none, it cycles through everything that's connected.
 - **Say a device by name.** Say the name shown in the panel, or a nickname you give a device, to switch straight to it. A headset's name switches its speaker and microphone together.
-- **A natural voice, if you want one.** Instead of the Windows voice, device names can be read by Martha, a small AI voice that runs on your PC. One 49 MB download, then it works offline.
+- **A natural voice, if you want one.** Instead of the Windows voice, device names can be read by a small AI voice that runs on your PC, with ten voices to choose from. One 49 MB download, then it works offline.
 - **Shortcuts without voice.** Optional keys switch playback or the microphone straight away, with no panel to hold open.
 - **Offline.** Speech is recognized by the engine built into Windows. Nothing is sent anywhere.
 - **Light.** Native C++ and Win32, no framework, no runtime, no background polling. The speech engine is loaded only when it's needed and released after 30 seconds.
@@ -59,7 +59,7 @@ Open Settings with the gear in the panel, from the tray menu, or with `AudioSwit
 - **Shortcuts.** Click a shortcut and press the keys you want. Backspace removes it and Esc cancels. A shortcut needs Ctrl, Alt or Win, except F1 to F24, Pause, Scroll Lock and Insert, which work alone.
 - **Voice.** Turn voice commands on or off, and change the words. Separate words with commas.
 - **Sound.** A chime, the device name read aloud, or nothing. You hear your choice as you pick it.
-- **Natural voice.** With Say name, reads names in Martha's voice instead of the Windows voice. See [Natural voice](#natural-voice).
+- **Natural voice.** With Say name, reads names in an AI voice instead of the Windows voice, and **Voice** picks which one. See [Natural voice](#natural-voice).
 - **Panel.** At the bottom or the top of the screen, or off.
 - **Switch calls too.** Also moves the device apps use for calls, so Teams, Discord and the like follow you. On by default.
 
@@ -96,13 +96,14 @@ If recognition is unreliable, use words that sound different from each other, an
 
 ## Natural voice
 
-The Windows voice reads device names clearly, but it sounds robotic. Turn on **Natural voice** in Settings (it appears when Sound is set to Say name) to hear them in Martha's voice instead. Martha is a voice of [Kitten TTS 2 nano](https://huggingface.co/KittenML/kitten-tts-2-nano), an AI text-to-speech model small enough to run on any PC.
+The Windows voice reads device names clearly, but it sounds robotic. Turn on **Natural voice** in Settings (it appears when Sound is set to Say name) to hear them in a natural voice instead, from [Kitten TTS 2 nano](https://huggingface.co/KittenML/kitten-tts-2-nano), an AI text-to-speech model small enough to run on any PC. **Voice** chooses from its ten voices (Danny, Edith, Eleanor, Grace, Iris, Martha, Max, Otis, Serena and Vincent; Martha unless you pick another), and you hear the one you pick.
 
-- **One download, then offline.** Turning it on downloads 49 MB from Hugging Face, PyPI and GitHub (114 MB on ARM64, where ONNX Runtime comes in a larger package). Each file is checked against a SHA-256 hash built into AudioSwitch. After that nothing is downloaded or sent.
-- **No cost while idle.** Names are spoken from clips made ahead of time: when you turn it on, when a device appears and when you rename one. Making them takes a second or two, in a separate low-priority process that then exits, so AudioSwitch itself never loads the model. A clip is under 100 KB.
+- **One download, then offline.** Turning it on downloads 49 MB from Hugging Face, PyPI and GitHub (114 MB on ARM64, where ONNX Runtime comes in a larger package). Each file is checked against a SHA-256 hash built into AudioSwitch. A dropped connection is retried for about a minute. After that nothing is downloaded or sent.
+- **No cost while idle.** Names are spoken from clips made ahead of time: when you turn it on or pick a voice, when a device appears and when you rename one. Making them takes a second or two, in a separate low-priority process that then exits, so AudioSwitch itself never loads the model. A clip is under 100 KB.
+- **Sounds even.** Every clip is made equally loud, about as loud as the Windows voice. A message of several parts, such as "Couldn't switch to Speakers" or a headset's speaker and microphone switched together, is joined from clips the first time; after that it has a clip of its own, so it flows as one sentence.
 - **Needs the Visual C++ runtime.** ONNX Runtime, which runs the model, needs the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). Most PCs have it; if yours doesn't, Settings says so.
-- **English.** Martha reads English. Names in other languages or with unusual spellings are guessed at; a nickname spelled the way it sounds fixes them.
-- **Removing it.** Turn it off, close AudioSwitch, and delete `%LOCALAPPDATA%\AudioSwitch\Voice` (or the `Voice` folder next to a portable `AudioSwitch.exe`).
+- **English.** The voices read English. Names in other languages or with unusual spellings are guessed at; a nickname spelled the way it sounds fixes them.
+- **Removing it.** Turn it off, and Settings offers to delete its files. They are in `%LOCALAPPDATA%\AudioSwitch\Voice`, or the `Voice` folder next to a portable `AudioSwitch.exe`.
 
 If something goes wrong, such as a failed download, the setting says what happened, and the Windows voice speaks until it's fixed.
 

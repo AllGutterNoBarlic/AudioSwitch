@@ -3,6 +3,7 @@
 #include "Common.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <span>
@@ -64,13 +65,31 @@ public:
     bool IsInstalled() const;
     bool IsRendering() const { return m_helper != nullptr; }
     const std::wstring& Folder() const { return m_folder; }
+    // How much of the download is done, 0 to 1, while downloading.
+    double Progress() const;
+
+    // Which of the voices speaks (voice::Voices()). Changing it drops the
+    // other voice's clips; Prepare makes the new ones.
+    void SetVoice(const std::wstring& voice);
+    const std::wstring& Voice() const { return m_voice; }
+
+    // Bytes the voice's files and clips take on disk, and deleting them (only
+    // while it's turned off).
+    uint64_t FilesSize() const { return m_filesBytes; }
+    bool RemoveFiles();
 
     // Phrases the app may say soon: rendered in the background unless they
     // already have a clip.
     void Prepare(const std::vector<std::wstring>& phrases);
     // One WAV of the phrases' clips, with short pauses between them ("." is a
     // pause between sentences). False if a clip is missing; it is then queued.
+    // A sentence of several parts gets a clip of its own the first time, so
+    // after that it is spoken in one go.
     bool Assemble(const std::vector<std::wstring>& parts, std::vector<BYTE>& wav, ULONGLONG& milliseconds);
+    // Whether Assemble would succeed.
+    bool CanSay(const std::vector<std::wstring>& parts) const;
+    // The parts as one sentence: {"A", "and", "B"} is "A and B", {"A", ".", "B"} is "A. B".
+    static std::wstring Sentence(const std::vector<std::wstring>& parts);
 
     Event OnMessage(WPARAM wp, LPARAM lp);
     void Shutdown();
@@ -84,14 +103,20 @@ private:
     void StartHelper();
     void OnHelperExit();
     void StopHelper();
+    std::wstring ClipFolder() const;
     std::wstring ClipPath(const std::wstring& phrase, const wchar_t* extension) const;
     bool HasClipOrFailed(const std::wstring& phrase) const;
+    bool ReadClip(const std::wstring& phrase, std::vector<int16_t>& pcm);
+    void ForEachClipFolder(const std::function<void(const std::wstring&, const std::wstring&)>& action) const;
+    void RefreshFilesSize();
 
     HWND m_hwnd = nullptr;
     UINT m_message = 0;
     std::wstring m_folder;
     bool m_enabled = false;
     bool m_installed = false;
+    std::wstring m_voice;
+    uint64_t m_filesBytes = 0;
     bool m_needsRuntime = false;
     void Fail(std::wstring error, std::wstring advice);
     std::wstring m_error;   // why it failed (short), or empty
