@@ -271,12 +271,19 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_SETTINGCHANGE:
-            if (lp && CompareStringOrdinal(reinterpret_cast<LPCWSTR>(lp), -1, L"ImmersiveColorSet", -1, TRUE) ==
-                          CSTR_EQUAL) {
+            // Light/dark mode, or a high contrast theme on or off.
+            if (wp == SPI_SETHIGHCONTRAST ||
+                (lp && CompareStringOrdinal(reinterpret_cast<LPCWSTR>(lp), -1, L"ImmersiveColorSet", -1, TRUE) ==
+                           CSTR_EQUAL)) {
                 gfx::AllowDarkMenus();
                 m_overlay.OnThemeChanged();
                 UpdateTray(true);
             }
+            return 0;
+
+        case WM_SYSCOLORCHANGE:  // a contrast theme's colors changed
+            m_overlay.OnThemeChanged();
+            UpdateTray(true);
             return 0;
 
         case WM_DISPLAYCHANGE:
@@ -924,21 +931,22 @@ void App::UpdateTray(bool forceIcon) {
     const AudioDevice* output = FindActive(Flow::Output, m_defaultOutput);
     const AudioDevice* input = FindActive(Flow::Input, m_defaultInput);
     const wchar_t g = output ? GlyphFor(*output, Flow::Output) : glyph::Mute;
-    const bool light = gfx::SystemUsesLightTheme();
+    const D2D1_COLOR_F ink = gfx::TaskbarInk();
+    const bool sameInk = ink.r == m_trayInk.r && ink.g == m_trayInk.g && ink.b == m_trayInk.b;
 
-    if (forceIcon || !m_trayIcon || g != m_trayGlyph || light != m_trayLight) {
+    if (forceIcon || !m_trayIcon || g != m_trayGlyph || !sameInk) {
         // Draw at the taskbar's scale. GetDpiForSystem() is fixed at the value
         // the process started with, so it misses later scaling changes.
         UINT dpi = 0;
         if (HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr)) dpi = GetDpiForWindow(taskbar);
         if (!dpi) dpi = GetDpiForSystem();
         const int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
-        HICON icon = gfx::CreateGlyphIcon(g, size, light ? D2D1::ColorF(0.10f, 0.10f, 0.10f) : D2D1::ColorF(1, 1, 1));
+        HICON icon = gfx::CreateGlyphIcon(g, size, ink);
         if (!icon) LoadIconMetric(m_instance, MAKEINTRESOURCEW(IDI_APP), LIM_SMALL, &icon);
         HICON old = m_trayIcon;
         m_trayIcon = icon;
         m_trayGlyph = g;
-        m_trayLight = light;
+        m_trayInk = ink;
         if (old) {
             m_tray.Update(m_trayIcon, m_trayTip);
             DestroyIcon(old);

@@ -112,31 +112,85 @@ D2D1_COLOR_F AccentShade(int index, D2D1_COLOR_F fallback) {
     return ReadAccent(index, c) ? c : fallback;
 }
 
-// Developer builds: AUDIOSWITCH_THEME=light or dark stands in for the Windows
-// setting, to check (and screenshot) both themes without changing it.
-static int ThemeOverride() {
+// Developer builds: AUDIOSWITCH_THEME=light, dark or contrast stands in for
+// the Windows setting, to check (and screenshot) each without changing it.
+enum class ForcedTheme { None, Dark, Light, Contrast };
+static ForcedTheme ThemeOverride() {
 #ifdef AUDIOSWITCH_DEV_INSTANCE
-    wchar_t value[8] = {};
+    wchar_t value[16] = {};
     if (GetEnvironmentVariableW(L"AUDIOSWITCH_THEME", value, ARRAYSIZE(value))) {
-        if (_wcsicmp(value, L"light") == 0) return 1;
-        if (_wcsicmp(value, L"dark") == 0) return 0;
+        if (_wcsicmp(value, L"light") == 0) return ForcedTheme::Light;
+        if (_wcsicmp(value, L"dark") == 0) return ForcedTheme::Dark;
+        if (_wcsicmp(value, L"contrast") == 0) return ForcedTheme::Contrast;
     }
 #endif
-    return -1;
+    return ForcedTheme::None;
+}
+
+bool HighContrast() {
+    const ForcedTheme forced = ThemeOverride();
+    if (forced != ForcedTheme::None) return forced == ForcedTheme::Contrast;
+    HIGHCONTRASTW hc = {sizeof(hc)};
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+}
+
+D2D1_COLOR_F SysColor(int index) {
+    if (ThemeOverride() == ForcedTheme::Contrast) {
+        // Windows 11's "Aquatic" contrast theme, so it can be seen without
+        // switching the whole desktop.
+        switch (index) {
+            case COLOR_WINDOW: case COLOR_BTNFACE: return Rgb(0x202020);
+            case COLOR_WINDOWTEXT: case COLOR_BTNTEXT: return Rgb(0xFFFFFF);
+            case COLOR_HIGHLIGHT: return Rgb(0x8EE3F0);
+            case COLOR_HIGHLIGHTTEXT: return Rgb(0x263B50);
+            case COLOR_GRAYTEXT: return Rgb(0xA6A6A6);
+            case COLOR_HOTLIGHT: return Rgb(0x75E9FC);
+            default: break;
+        }
+    }
+    const COLORREF c = GetSysColor(index);
+    return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, 1.0f);
 }
 
 bool SystemUsesLightTheme() {
-    const int forced = ThemeOverride();
-    return forced >= 0 ? forced != 0 : ReadPersonalize(L"SystemUsesLightTheme", 0) != 0;
+    const ForcedTheme forced = ThemeOverride();
+    if (forced != ForcedTheme::None) return forced == ForcedTheme::Light;
+    return ReadPersonalize(L"SystemUsesLightTheme", 0) != 0;
 }
 
 bool AppsUseLightTheme() {
-    const int forced = ThemeOverride();
-    return forced >= 0 ? forced != 0 : ReadPersonalize(L"AppsUseLightTheme", 1) != 0;
+    const ForcedTheme forced = ThemeOverride();
+    if (forced != ForcedTheme::None) return forced == ForcedTheme::Light;
+    return ReadPersonalize(L"AppsUseLightTheme", 1) != 0;
+}
+
+static bool IsLight(D2D1_COLOR_F c) {
+    return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b > 0.5f;
+}
+
+D2D1_COLOR_F TaskbarInk() {
+    if (HighContrast()) return SysColor(COLOR_WINDOWTEXT);
+    return SystemUsesLightTheme() ? D2D1::ColorF(0.10f, 0.10f, 0.10f) : D2D1::ColorF(1, 1, 1);
 }
 
 Theme CurrentTheme() {
     Theme t;
+    if (HighContrast()) {
+        t.highContrast = true;
+        t.panel = SysColor(COLOR_WINDOW);
+        t.light = IsLight(t.panel);
+        t.border = SysColor(COLOR_WINDOWTEXT);
+        t.text = SysColor(COLOR_WINDOWTEXT);
+        t.textSecondary = t.text;
+        t.subtle = t.panel;
+        t.divider = SysColor(COLOR_GRAYTEXT);
+        t.accent = SysColor(COLOR_HIGHLIGHT);
+        t.onAccent = SysColor(COLOR_HIGHLIGHTTEXT);
+        t.success = t.accent;
+        t.warning = t.text;
+        t.error = t.text;
+        return t;
+    }
     t.light = SystemUsesLightTheme();
     if (t.light) {
         t.panel = Rgb(0xF9F9F9, 0.98f);

@@ -138,7 +138,7 @@ private:
     HICON m_trayIcon = nullptr;
     std::wstring m_trayTip;
     wchar_t m_trayGlyph = 0;
-    bool m_trayLight = false;
+    D2D1_COLOR_F m_trayInk = {};
     int m_trayRetries = 0;
     Feedback m_feedback;
 

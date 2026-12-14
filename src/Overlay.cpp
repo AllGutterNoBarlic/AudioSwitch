@@ -428,7 +428,7 @@ void Overlay::Render() {
     const D2D1_RECT_F panel = D2D1::RectF(kMargin, kMargin, kMargin + kPanelW, kMargin + kPanelH);
 
     // Soft shadow: stacked translucent rounded rects (no blur effect needed).
-    for (int i = 6; i >= 1; --i) {
+    for (int i = m_theme.highContrast ? 0 : 6; i >= 1; --i) {
         const float spread = i * 2.0f;
         m_brush->SetColor(D2D1::ColorF(0, 0, 0, m_theme.light ? 0.020f : 0.040f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(panel.left - spread, panel.top - spread + 3.0f,
@@ -471,6 +471,12 @@ void Overlay::Render() {
 
 void Overlay::DrawHover(ID2D1RenderTarget* rt, const D2D1_RECT_F& rect, OverlayAction action) {
     if (m_hot != action) return;
+    if (m_theme.highContrast) {  // an outline, as contrast themes show hover
+        const D2D1_RECT_F inner = D2D1::RectF(rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f);
+        m_brush->SetColor(m_theme.accent);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(inner, 6.0f, 6.0f), m_brush.Get(), m_pressed == action ? 2.0f : 1.0f);
+        return;
+    }
     const float strength = m_pressed == action ? 0.5f : 1.0f;
     m_brush->SetColor(m_theme.light ? D2D1::ColorF(0, 0, 0, 0.04f / strength) : D2D1::ColorF(1, 1, 1, 0.05f / strength));
     rt->FillRoundedRectangle(D2D1::RoundedRect(rect, 6.0f, 6.0f), m_brush.Get());
@@ -555,7 +561,9 @@ void Overlay::DrawStatus(ID2D1RenderTarget* rt, float top) {
         for (int i = 0; i < 5; ++i) {
             const float h = heights[i];
             const bool on = lit > static_cast<float>(i) + 0.15f;
-            m_brush->SetColor(on ? m_theme.accent : WithAlpha(m_theme.textSecondary, 0.35f));
+            m_brush->SetColor(on                    ? m_theme.accent
+                              : m_theme.highContrast ? m_theme.divider
+                                                     : WithAlpha(m_theme.textSecondary, 0.35f));
             rt->FillRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(x, cy + 9.0f - h, x + barW, cy + 9.0f), barW / 2, barW / 2),
                 m_brush.Get());

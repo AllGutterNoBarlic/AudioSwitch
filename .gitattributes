@@ -1,0 +1,6 @@
+# Normalize line endings in the repository; check out with the platform default.
+* text=auto
+
+# Binary assets
+*.ico binary
+*.png binary

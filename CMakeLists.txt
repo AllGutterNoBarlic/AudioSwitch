@@ -64,6 +64,7 @@ add_executable(AudioSwitch WIN32
     src/App.cpp
     src/Graphics.cpp
     src/Overlay.cpp
+    src/SettingsAccessibility.cpp
     src/SettingsWindow.cpp
     src/Tray.cpp
     src/AudioSwitch.rc
@@ -73,7 +74,10 @@ add_executable(AudioSwitch WIN32
 target_include_directories(AudioSwitch PRIVATE assets)
 
 target_link_libraries(AudioSwitch PRIVATE
-    audioswitch_core comctl32 d2d1 dwmapi dwrite shcore uxtheme)
+    audioswitch_core comctl32 d2d1 dwmapi dwrite shcore uxtheme uiautomationcore delayimp)
+
+# Screen reader support loads only when a screen reader asks for it.
+target_link_options(AudioSwitch PRIVATE /DELAYLOAD:UIAutomationCore.dll)
 
 # ---------------------------------------------------------------------------
 # Tests (console app: `ctest -C Release` or run AudioSwitchTests.exe)
