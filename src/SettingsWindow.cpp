@@ -214,6 +214,11 @@ void SettingsWindow::BringToFront() {
 }
 
 void SettingsWindow::Refresh() {
+    // Called from App, outside this window's message handling: tell a screen
+    // reader what changed (a device's name, voice turned off from the tray).
+    const bool watch = m_a11yRoot && m_hwnd && UiaClientsAreListening();
+    A11yState before;
+    if (watch) before = CaptureA11yState();
     // Rows are addressed by position, and a device that went away shifts the
     // ones below it: keep focus, hover, a press and a rename on their device.
     Target* const targets[] = {&m_editTarget, &m_focus, &m_hot, &m_pressed};
@@ -239,6 +244,7 @@ void SettingsWindow::Refresh() {
     }
     m_startupEnabled = startup::IsEnabled();
     Invalidate();
+    if (watch && m_hwnd) RaiseA11yEvents(before);
 }
 
 // ---------------------------------------------------------------------------
@@ -506,8 +512,12 @@ void SettingsWindow::BeginEdit(const Target& target) {
     SendMessageW(m_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
     SendMessageW(m_edit, EM_LIMITTEXT, static_cast<WPARAM>(limit), 0);
     SetWindowSubclass(m_edit, EditProc, kEditSubclassId, reinterpret_cast<DWORD_PTR>(this));
-    SetAccessibleName(m_edit, target.kind == Kind::Field ? std::wstring(kWordTitles[target.a == 0 ? 0 : 1])
-                                                         : L"Name for this device");
+    // Only for a screen reader: naming it loads the accessibility runtime.
+    if (m_a11yRoot || ScreenReaderRunning()) {
+        SetAccessibleName(m_edit, target.kind == Kind::Field ? std::wstring(kWordTitles[target.a == 0 ? 0 : 1])
+                                                             : L"Name for this device");
+        m_editNamed = true;
+    }
 
     Build(nullptr);  // finds where the text goes
     const Target row = target.kind == Kind::Rename ? Target{Kind::Device, target.a, target.b} : target;
@@ -553,6 +563,7 @@ void SettingsWindow::FinishEdit(bool commit) {
     m_edit = nullptr;
     m_editTarget = {};
     if (GetFocus() == edit && !m_closing) SetFocus(m_hwnd);
+    if (std::exchange(m_editNamed, false)) ClearAccessibleName(edit);
     DestroyWindow(edit);
 
     if (commit && target.kind == Kind::Field)
@@ -654,7 +665,6 @@ LRESULT CALLBACK SettingsWindow::EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
 void SettingsWindow::Build(ID2D1RenderTarget* rt) {
     m_hits.clear();
-    m_textCount = 0;
     const Settings& s = m_app.GetSettings();
     const float width = m_clientW / Scale();
     const float left = kPage;
@@ -1100,7 +1110,11 @@ void SettingsWindow::AddHit(const Target& target, D2D1_RECT_F rect, bool focusab
 }
 
 void SettingsWindow::AddText(Kind kind, const std::wstring& text, D2D1_RECT_F rect) {
-    if (!text.empty()) m_hits.push_back({{kind, m_textCount++, 0}, rect, false, text});
+    // Keyed by the words, so a heading stays the same element when text
+    // above it comes or goes.
+    if (text.empty()) return;
+    const int key = static_cast<int>(std::hash<std::wstring>{}(text) & 0x7FFFFFFF);
+    m_hits.push_back({{kind, key, 0}, rect, false, text});
 }
 
 void SettingsWindow::Text(ID2D1RenderTarget* rt, const std::wstring& text, IDWriteTextFormat* format,
@@ -1366,20 +1380,26 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(m_hwnd);
             return 0;
         case kMsgA11yActivate: {
-            const std::vector<Target> queue = std::exchange(m_a11yQueue, {});
-            for (const Target& target : queue) {
-                if (!m_hwnd || !A11yExists(target) || !Describe(target).enabled) continue;
+            const std::vector<A11yRequest> queue = std::exchange(m_a11yQueue, {});
+            const std::shared_ptr<SettingsWindow*> link = m_a11yLink;
+            for (const A11yRequest& request : queue) {
+                EnsureLayout();
+                const Target target = A11yResolve(request.target, request.key);  // its row may have moved
+                if (target.kind == Kind::None || !A11yExists(target) || !Describe(target).enabled) continue;
                 const bool watch = m_a11yRoot && UiaClientsAreListening();
                 A11yState before;
                 if (watch) before = CaptureA11yState(target);
                 A11yActivate(target);
-                if (watch && m_hwnd) RaiseA11yEvents(before);
+                // Opening a link or loading speech can run a message loop
+                // that closes (and deletes) this window.
+                if (*link != this || !m_hwnd) return 0;
+                if (watch) RaiseA11yEvents(before);
             }
             return 0;
         }
         case WM_GETOBJECT:
             if (static_cast<long>(lp) == static_cast<long>(UiaRootObjectId)) {
-                if (!m_a11yRoot) m_a11yRoot = SettingsElement::Create(m_a11yLink, {});
+                if (!m_a11yRoot) m_a11yRoot = SettingsElement::Create(m_a11yLink, {}, {});
                 if (m_a11yRoot) return UiaReturnRawElementProvider(m_hwnd, wp, lp, m_a11yRoot.Get());
             }
             break;
@@ -1587,6 +1607,7 @@ SettingsWindow::A11yInfo SettingsWindow::Describe(const Target& t) {
             if (t.b < 0) {
                 info.controlType = UIA_GroupControlTypeId;
                 info.name = kSegmentTitles[t.a];
+                info.selectionContainer = true;
                 break;
             }
             if (t.b > 2) break;
@@ -1678,14 +1699,32 @@ void SettingsWindow::A11yActivate(const Target& target) {
     }
 }
 
-void SettingsWindow::A11yQueueActivate(const Target& target) {
+void SettingsWindow::A11yQueueActivate(const Target& target, const std::wstring& key) {
     // A screen reader waits on these calls, so they return at once (as UI
     // Automation asks of Invoke) and the work runs like a click would, from
     // the message loop. Loading the speech engine inside the call, when
     // voice is switched back on, left it unable to shut down.
     if (!m_hwnd) return;
-    m_a11yQueue.push_back(target);
+    m_a11yQueue.push_back({target, key});
     if (m_a11yQueue.size() == 1) PostMessageW(m_hwnd, kMsgA11yActivate, 0, 0);
+}
+
+std::wstring SettingsWindow::A11yKey(const Target& target) const {
+    if ((target.kind != Kind::Device && target.kind != Kind::Rename) || target.a < 0 || target.a > 1 || target.b < 0 ||
+        target.b >= static_cast<int>(m_rows[target.a].size()))
+        return {};
+    return m_rows[target.a][static_cast<size_t>(target.b)].device.id;
+}
+
+SettingsWindow::Target SettingsWindow::A11yResolve(const Target& target, const std::wstring& key) const {
+    if (key.empty()) return target;
+    if (target.a < 0 || target.a > 1) return {};
+    const auto& rows = m_rows[target.a];
+    auto it = std::find_if(rows.begin(), rows.end(), [&](const DeviceRow& r) { return r.device.id == key; });
+    if (it == rows.end()) return {};
+    Target moved = target;
+    moved.b = static_cast<int>(it - rows.begin());
+    return moved;
 }
 
 bool SettingsWindow::A11ySetValue(const Target& target, const std::wstring& text) {
@@ -1697,23 +1736,24 @@ bool SettingsWindow::A11ySetValue(const Target& target, const std::wstring& text
 
 ComPtr<IRawElementProviderSimple> SettingsWindow::A11yProvider(const Target& target) {
     if (target.kind == Kind::None && m_a11yRoot) return m_a11yRoot;
-    return SettingsElement::Create(m_a11yLink, target);
+    return SettingsElement::Create(m_a11yLink, target, A11yKey(target));
 }
 
-std::wstring SettingsWindow::NoticeText() const {
-    if (m_recording >= 0) return m_recordHint.empty() ? std::wstring(kRecordingHint) : m_recordHint;
-    const std::wstring& shortcut = !m_shortcutError.empty() ? m_shortcutError : m_app.HotkeyError();
-    if (!shortcut.empty()) return shortcut;
-    if (!m_startupError.empty()) return m_startupError;
-    if (m_app.GetSettings().voiceEnabled) return m_app.VoiceError();
-    return {};
+void SettingsWindow::NoticeTexts(std::wstring (&out)[kNoticeCount]) const {
+    if (m_recording >= 0) out[0] = m_recordHint.empty() ? std::wstring(kRecordingHint) : m_recordHint;
+    out[1] = !m_shortcutError.empty() ? m_shortcutError : m_app.HotkeyError();
+    out[2] = m_startupError;
+    if (m_app.GetSettings().voiceEnabled) out[3] = m_app.VoiceError();
 }
 
-SettingsWindow::A11yItem SettingsWindow::CaptureA11yItem(const Target& target) {
+SettingsWindow::A11yItem SettingsWindow::CaptureA11yItem(const Target& target, const std::wstring& key) {
     A11yItem item;
-    if (target.kind == Kind::None || !A11yExists(target)) return item;
-    const A11yInfo info = Describe(target);
-    item.target = target;
+    EnsureLayout();
+    const Target where = A11yResolve(target, key);
+    if (where.kind == Kind::None || !A11yExists(where)) return item;
+    const A11yInfo info = Describe(where);
+    item.target = where;
+    item.key = key;
     item.name = info.name;
     item.value = info.value;
     item.toggle = info.toggle;
@@ -1722,12 +1762,13 @@ SettingsWindow::A11yItem SettingsWindow::CaptureA11yItem(const Target& target) {
 
 SettingsWindow::A11yState SettingsWindow::CaptureA11yState(const Target& subject) {
     A11yState state;
-    state.focus = CaptureA11yItem(A11yFocus());
-    if (subject.kind != Kind::None && subject != state.focus.target) state.subject = CaptureA11yItem(subject);
+    const Target focus = A11yFocus();
+    state.focus = CaptureA11yItem(focus, A11yKey(focus));
+    if (subject.kind != Kind::None) state.subject = CaptureA11yItem(subject, A11yKey(subject));
     const Settings& s = m_app.GetSettings();
     state.segment[kSegmentSound] = SoundIndex(s.sound);
     state.segment[kSegmentPanel] = PanelIndex(s.overlay);
-    state.notice = NoticeText();
+    NoticeTexts(state.notices);
     return state;
 }
 
@@ -1748,11 +1789,26 @@ void RaiseStringChange(IRawElementProviderSimple* provider, PROPERTYID id, const
 
 void SettingsWindow::RaiseA11yEvents(const A11yState& before) {
     if (!m_a11yRoot || !m_hwnd || !UiaClientsAreListening()) return;
-    const A11yState now = CaptureA11yState(before.subject.target);
+    A11yState now;
+    {
+        const Target focus = A11yFocus();
+        now.focus = CaptureA11yItem(focus, A11yKey(focus));
+        if (before.subject.target.kind != Kind::None)
+            now.subject = CaptureA11yItem(before.subject.target, before.subject.key);
+        const Settings& s = m_app.GetSettings();
+        now.segment[kSegmentSound] = SoundIndex(s.sound);
+        now.segment[kSegmentPanel] = PanelIndex(s.overlay);
+        NoticeTexts(now.notices);
+    }
+    auto same = [](const A11yItem& a, const A11yItem& b) {
+        if (a.target.kind != b.target.kind || a.target.a != b.target.a) return false;
+        return a.key.empty() && b.key.empty() ? a.target.b == b.target.b : a.key == b.key;
+    };
 
-    // Changes to an element: the one acted on, and the focused one if focus stayed.
+    // Changes to an element: the one acted on, and the focused one if focus
+    // stayed on it (and it isn't the one acted on, already covered).
     auto compare = [&](const A11yItem& was, const A11yItem& is) {
-        if (was.target.kind == Kind::None || was.target != is.target) return;
+        if (was.target.kind == Kind::None || is.target.kind == Kind::None || !same(was, is)) return;
         auto provider = A11yProvider(is.target);
         if (!provider) return;
         if (was.toggle >= 0 && is.toggle >= 0 && was.toggle != is.toggle) {
@@ -1766,7 +1822,8 @@ void SettingsWindow::RaiseA11yEvents(const A11yState& before) {
         if (was.name != is.name) RaiseStringChange(provider.Get(), UIA_NamePropertyId, was.name, is.name);
     };
     compare(before.subject, now.subject);
-    if (now.focus.target == before.focus.target) compare(before.focus, now.focus);
+    const bool focusStayed = same(before.focus, now.focus);
+    if (focusStayed && !same(before.focus, before.subject)) compare(before.focus, now.focus);
 
     // A newly chosen option of a segmented control.
     for (int i = 0; i < 2; ++i) {
@@ -1776,12 +1833,14 @@ void SettingsWindow::RaiseA11yEvents(const A11yState& before) {
     }
 
     // Focus moved within the window (Tab, arrows, a closed text box).
-    if (now.focus.target != before.focus.target && now.focus.target.kind != Kind::None && ::GetFocus() == m_hwnd)
+    if (!focusStayed && now.focus.target.kind != Kind::None && ::GetFocus() == m_hwnd)
         if (auto provider = A11yProvider(now.focus.target))
             UiaRaiseAutomationEvent(provider.Get(), UIA_AutomationFocusChangedEventId);
 
     // A hint or error appeared: read it out.
-    if (now.notice != before.notice && !now.notice.empty()) AnnounceNotice(m_a11yRoot.Get(), now.notice);
+    for (int i = 0; i < kNoticeCount; ++i)
+        if (now.notices[i] != before.notices[i] && !now.notices[i].empty())
+            AnnounceNotice(m_a11yRoot.Get(), now.notices[i], i);
 }
 
 SettingsWindow::Target SettingsWindow::HitTest(int x, int y) const {
@@ -1890,9 +1949,10 @@ void SettingsWindow::LoadPalette() {
     Palette& c = m_c;
     if (gfx::HighContrast()) {
         // Only the theme's own colors, each used for what it's meant for.
+        // Controls use the window pair throughout (not the button pair), so a
+        // theme whose button colors differ can't put text on a clashing fill.
         const D2D1_COLOR_F window = gfx::SysColor(COLOR_WINDOW), text = gfx::SysColor(COLOR_WINDOWTEXT);
-        const D2D1_COLOR_F gray = gfx::SysColor(COLOR_GRAYTEXT), face = gfx::SysColor(COLOR_BTNFACE);
-        const D2D1_COLOR_F faceText = gfx::SysColor(COLOR_BTNTEXT), highlight = gfx::SysColor(COLOR_HIGHLIGHT);
+        const D2D1_COLOR_F gray = gfx::SysColor(COLOR_GRAYTEXT), highlight = gfx::SysColor(COLOR_HIGHLIGHT);
         const D2D1_COLOR_F highlightText = gfx::SysColor(COLOR_HIGHLIGHTTEXT);
         const D2D1_COLOR_F clear = D2D1::ColorF(0, 0, 0, 0);
         c.light = 0.2126f * window.r + 0.7152f * window.g + 0.0722f * window.b > 0.5f;
@@ -1901,8 +1961,8 @@ void SettingsWindow::LoadPalette() {
         c.cardStroke = c.divider = gray;
         c.text = c.text2 = c.text3 = text;
         c.textDisabled = gray;
-        c.control = c.controlHover = c.controlPressed = face;
-        c.controlStroke = c.controlStrong = faceText;
+        c.control = c.controlHover = c.controlPressed = window;
+        c.controlStroke = c.controlStrong = text;
         c.controlAlt = window;
         c.selected = window;
         c.subtleHover = c.subtlePressed = clear;  // hover shows as an outline instead

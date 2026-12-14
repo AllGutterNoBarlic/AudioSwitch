@@ -38,16 +38,23 @@ HRESULT String(VARIANT* out, const std::wstring& value) {
 }  // namespace
 
 ComPtr<IRawElementProviderSimple> SettingsElement::Create(std::shared_ptr<SettingsWindow*> link,
-                                                          const Target& target) {
+                                                          const Target& target, const std::wstring& key) {
     ComPtr<IRawElementProviderSimple> out;
-    out.Attach(static_cast<IRawElementProviderSimple*>(new (std::nothrow) SettingsElement(std::move(link), target)));
+    out.Attach(
+        static_cast<IRawElementProviderSimple*>(new (std::nothrow) SettingsElement(std::move(link), target, key)));
     return out;
 }
 
 SettingsWindow* SettingsElement::Window() const {
     SettingsWindow* window = *m_link;
     if (!window || !window->m_hwnd) return nullptr;
-    return IsRoot() || window->A11yExists(m_target) ? window : nullptr;
+    if (IsRoot()) return window;
+    if (!m_key.empty()) {
+        const Target where = window->A11yResolve(m_target, m_key);
+        if (where.kind == SettingsWindow::Kind::None) return nullptr;  // the device is gone
+        m_target = where;
+    }
+    return window->A11yExists(m_target) ? window : nullptr;
 }
 
 void SettingsElement::Act(SettingsWindow* window, const std::function<void()>& action) {
@@ -85,6 +92,8 @@ IFACEMETHODIMP SettingsElement::QueryInterface(REFIID riid, void** out) {
         *out = static_cast<IValueProvider*>(this);
     else if (riid == __uuidof(ISelectionItemProvider))
         *out = static_cast<ISelectionItemProvider*>(this);
+    else if (riid == __uuidof(ISelectionProvider))
+        *out = static_cast<ISelectionProvider*>(this);
     else
         return E_NOINTERFACE;
     AddRef();
@@ -127,6 +136,8 @@ IFACEMETHODIMP SettingsElement::GetPatternProvider(PATTERNID pattern, IUnknown**
         provider = static_cast<IValueProvider*>(this);
     else if (pattern == UIA_SelectionItemPatternId && info.selected >= 0)
         provider = static_cast<ISelectionItemProvider*>(this);
+    else if (pattern == UIA_SelectionPatternId && info.selectionContainer)
+        provider = static_cast<ISelectionProvider*>(this);
     if (provider) {
         provider->AddRef();
         *out = provider;
@@ -156,7 +167,8 @@ IFACEMETHODIMP SettingsElement::GetPropertyValue(PROPERTYID property, VARIANT* o
                                                    L"Choice", L"Link",   L"Close",  L"Heading",  L"Text"};
             const size_t kind = static_cast<size_t>(m_target.kind);
             std::wstring id = kind < std::size(kinds) ? kinds[kind] : L"Item";
-            id += L"." + std::to_wstring(m_target.a) + L"." + std::to_wstring(m_target.b);
+            id += L"." + std::to_wstring(m_target.a) + L"." +
+                  (m_key.empty() ? std::to_wstring(m_target.b) : std::to_wstring(KeyHash()));
             return String(out, id);
         }
         case UIA_IsEnabledPropertyId:
@@ -234,7 +246,9 @@ IFACEMETHODIMP SettingsElement::GetRuntimeId(SAFEARRAY** out) {
     *out = nullptr;
     if (IsRoot()) return S_OK;  // the HWND provider supplies the window's id
     if (!Window()) return UIA_E_ELEMENTNOTAVAILABLE;
-    const int ids[] = {UiaAppendRuntimeId, static_cast<int>(m_target.kind), m_target.a, m_target.b + 1};
+    // A device keeps its id when its row moves; other parts are fixed.
+    const int ids[] = {UiaAppendRuntimeId, static_cast<int>(m_target.kind), m_target.a,
+                       m_key.empty() ? m_target.b + 1 : KeyHash()};
     SAFEARRAY* array = SafeArrayCreateVector(VT_I4, 0, static_cast<ULONG>(std::size(ids)));
     if (!array) return E_OUTOFMEMORY;
     for (LONG i = 0; i < static_cast<LONG>(std::size(ids)); ++i) {
@@ -311,7 +325,7 @@ IFACEMETHODIMP SettingsElement::Invoke() {
     SettingsWindow* window = Window();
     if (!window) return UIA_E_ELEMENTNOTAVAILABLE;
     if (!window->Describe(m_target).enabled) return UIA_E_ELEMENTNOTENABLED;
-    window->A11yQueueActivate(m_target);
+    window->A11yQueueActivate(m_target, m_key);
     return S_OK;
 }
 
@@ -389,6 +403,45 @@ IFACEMETHODIMP SettingsElement::get_SelectionContainer(IRawElementProviderSimple
     return S_OK;
 }
 
+IFACEMETHODIMP SettingsElement::GetSelection(SAFEARRAY** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    SettingsWindow* window = Window();
+    if (!window) return UIA_E_ELEMENTNOTAVAILABLE;
+    // The chosen option: whichever child says it's selected.
+    for (const Target& option : window->A11yChildren(m_target)) {
+        if (window->Describe(option).selected <= 0) continue;
+        ComPtr<IRawElementProviderSimple> provider = window->A11yProvider(option);
+        SAFEARRAY* array = SafeArrayCreateVector(VT_UNKNOWN, 0, 1);
+        if (!array || !provider) {
+            if (array) SafeArrayDestroy(array);
+            return E_OUTOFMEMORY;
+        }
+        LONG index = 0;
+        const HRESULT hr = SafeArrayPutElement(array, &index, provider.Get());  // adds its own reference
+        if (FAILED(hr)) {
+            SafeArrayDestroy(array);
+            return hr;
+        }
+        *out = array;
+        return S_OK;
+    }
+    *out = SafeArrayCreateVector(VT_UNKNOWN, 0, 0);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+IFACEMETHODIMP SettingsElement::get_CanSelectMultiple(BOOL* out) {
+    if (!out) return E_POINTER;
+    *out = FALSE;
+    return Window() ? S_OK : UIA_E_ELEMENTNOTAVAILABLE;
+}
+
+IFACEMETHODIMP SettingsElement::get_IsSelectionRequired(BOOL* out) {
+    if (!out) return E_POINTER;
+    *out = TRUE;
+    return Window() ? S_OK : UIA_E_ELEMENTNOTAVAILABLE;
+}
+
 // --- Helpers ----------------------------------------------------------------------
 
 void SetAccessibleName(HWND hwnd, const std::wstring& name) {
@@ -405,7 +458,12 @@ void ClearAccessibleName(HWND hwnd) {
                                  static_cast<int>(std::size(props)));
 }
 
-void AnnounceNotice(IRawElementProviderSimple* provider, const std::wstring& text) {
+bool ScreenReaderRunning() {
+    BOOL running = FALSE;
+    return SystemParametersInfoW(SPI_GETSCREENREADER, 0, &running, 0) && running;
+}
+
+void AnnounceNotice(IRawElementProviderSimple* provider, const std::wstring& text, int source) {
     // Windows 10 1709 and later; looked up so older versions just stay quiet.
     using RaiseNotification =
         HRESULT(WINAPI*)(IRawElementProviderSimple*, NotificationKind, NotificationProcessing, BSTR, BSTR);
@@ -415,7 +473,7 @@ void AnnounceNotice(IRawElementProviderSimple* provider, const std::wstring& tex
     }();
     if (!raise || !provider || text.empty()) return;
     BSTR message = SysAllocString(text.c_str());
-    BSTR activity = SysAllocString(L"AudioSwitch.Settings.Notice");
+    BSTR activity = SysAllocString((L"AudioSwitch.Settings.Notice." + std::to_wstring(source)).c_str());
     if (message && activity)
         raise(provider, NotificationKind_Other, NotificationProcessing_ImportantMostRecent, message, activity);
     SysFreeString(message);

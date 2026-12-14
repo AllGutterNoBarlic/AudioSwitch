@@ -69,6 +69,7 @@ private:
         bool invoke = false;    // Invoke pattern
         int toggle = -1;        // Toggle pattern: -1 none, else 0 off / 1 on
         int selected = -1;      // SelectionItem pattern: -1 none, else 0 / 1
+        bool selectionContainer = false;  // Selection pattern (a segmented control as a whole)
         bool hasValue = false;  // Value pattern
         bool readOnly = true;
         int headingLevel = 0;
@@ -76,14 +77,22 @@ private:
     // What a screen reader was last told, to compare after a change.
     struct A11yItem {
         Target target;
+        std::wstring key;  // a device row's device id: rows move when devices come and go
         std::wstring name, value;
         int toggle = -1;
     };
+    // Hints and errors, each read out when it appears: recording hint,
+    // shortcut error, Start with Windows error, voice error.
+    static constexpr int kNoticeCount = 4;
     struct A11yState {
         A11yItem focus;
-        A11yItem subject;  // what a screen reader acted on, if not the focus
+        A11yItem subject;  // what a screen reader acted on
         int segment[2] = {-1, -1};  // chosen option of each segmented control
-        std::wstring notice;
+        std::wstring notices[kNoticeCount];
+    };
+    struct A11yRequest {
+        Target target;
+        std::wstring key;
     };
     struct Palette {
         bool light = false;
@@ -138,13 +147,17 @@ private:
     Target A11yFocus() const;
     void A11ySetFocus(const Target& target);
     void A11yActivate(const Target& target);
-    void A11yQueueActivate(const Target& target);
+    void A11yQueueActivate(const Target& target, const std::wstring& key);
+    std::wstring A11yKey(const Target& target) const;
+    // `target` where the element it names is now (a device row may have
+    // moved), or no target if it's gone.
+    Target A11yResolve(const Target& target, const std::wstring& key) const;
     bool A11ySetValue(const Target& target, const std::wstring& text);
     ComPtr<IRawElementProviderSimple> A11yProvider(const Target& target);
-    A11yItem CaptureA11yItem(const Target& target);
+    A11yItem CaptureA11yItem(const Target& target, const std::wstring& key);
     A11yState CaptureA11yState(const Target& subject = {});
     void RaiseA11yEvents(const A11yState& before);
-    std::wstring NoticeText() const;
+    void NoticeTexts(std::wstring (&out)[kNoticeCount]) const;
     static bool IsPointerTarget(const Target& target);
 
     // Layout and drawing: one pass that records hit areas and, given a
@@ -220,7 +233,6 @@ private:
 
     std::vector<Hit> m_hits;
     bool m_layoutDirty = true;  // m_hits may not match what the next paint shows
-    int m_textCount = 0;
     Target m_hot;
     Target m_pressed;
     Target m_focus;
@@ -237,6 +249,7 @@ private:
     Target m_editTarget;
     D2D1_RECT_F m_editRect = {};  // where the text goes, content DIPs
     UINT m_editGeneration = 0;
+    bool m_editNamed = false;  // the text box carries a name for screen readers
     HFONT m_editFont = nullptr;
     UINT m_editFontDpi = 0;
     HBRUSH m_editBrush = nullptr;
@@ -245,7 +258,7 @@ private:
     // to null when the window goes) before touching it.
     ComPtr<IRawElementProviderSimple> m_a11yRoot;
     std::shared_ptr<SettingsWindow*> m_a11yLink;
-    std::vector<Target> m_a11yQueue;  // screen reader requests waiting for the message loop
+    std::vector<A11yRequest> m_a11yQueue;  // screen reader requests waiting for the message loop
 
     gfx::Dib m_dib;
     ComPtr<ID2D1DCRenderTarget> m_target;
