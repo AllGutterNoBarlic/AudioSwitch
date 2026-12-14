@@ -1,5 +1,6 @@
 #include "Overlay.h"
 
+#include "Demo.h"
 #include "Util.h"
 
 #include <shellscalingapi.h>
@@ -379,6 +380,9 @@ void Overlay::PlaceOnMonitor() {
     UINT dpiX = 96, dpiY = 96;
     if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) dpiX = 96;
     m_dpi = dpiX;
+#ifdef AUDIOSWITCH_DEMO
+    m_dpi = demo::OverlayDpi(m_dpi);
+#endif
 
     const float scale = m_dpi / 96.0f;
     const int width = static_cast<int>(std::ceil((kPanelW + 2 * kMargin) * scale));
@@ -567,6 +571,12 @@ void Overlay::DrawStatus(ID2D1RenderTarget* rt, float top) {
 void Overlay::Present() {
     if (!m_hwnd || !m_dib.Dc()) return;
     POINT dst = {m_origin.x, m_origin.y + static_cast<LONG>(std::lround(m_slide))};
+#ifdef AUDIOSWITCH_DEMO
+    // Recording the panel for the README: keep it off the screen.
+    if (demo::OverlayFrame(m_dib.Bits(), m_dib.Width(), m_dib.Height(), std::clamp(m_opacity, 0.0f, 1.0f),
+                           dst.y - m_origin.y))
+        dst = {-32000, -32000};
+#endif
     SIZE size = {m_dib.Width(), m_dib.Height()};
     POINT src = {0, 0};
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, static_cast<BYTE>(std::lround(std::clamp(m_opacity, 0.0f, 1.0f) * 255.0f)),

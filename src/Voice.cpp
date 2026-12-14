@@ -4,6 +4,59 @@
 
 #include <sperror.h>
 
+#ifdef AUDIOSWITCH_DEMO
+
+// Demo builds have no speech engine and never open a microphone: words are
+// heard on a script instead (see Demo.h).
+#include "Demo.h"
+
+Voice::~Voice() {
+    Shutdown();
+}
+
+bool Voice::Init(HWND notifyWnd, UINT notifyMsg, std::wstring*) {
+    return demo::VoiceInit(notifyWnd, notifyMsg);
+}
+
+bool Voice::InitWithStream(HWND notifyWnd, UINT notifyMsg, IUnknown*, std::wstring*) {
+    return demo::VoiceInit(notifyWnd, notifyMsg);
+}
+
+void Voice::Shutdown() {
+    m_listening = false;
+    demo::VoiceShutdown();
+}
+
+bool Voice::IsReady() const {
+    return demo::VoiceReady();
+}
+
+bool Voice::SetPhrases(const std::vector<VoicePhrase>& phrases) {
+    demo::VoiceSetPhrases(phrases);
+    return true;
+}
+
+bool Voice::Start() {
+    m_listening = true;
+    demo::VoiceStart();
+    return true;
+}
+
+void Voice::Stop() {
+    m_listening = false;
+    demo::VoiceStop();
+}
+
+bool Voice::RestartAudio() {
+    return true;
+}
+
+std::vector<VoiceEvent> Voice::TakeEvents() {
+    return demo::VoiceTakeEvents();
+}
+
+#else
+
 namespace {
 
 // Same as sphelper.h's SpClearEvent, without pulling in that header.
@@ -56,6 +109,10 @@ std::wstring TokenName(ISpObjectToken* token) {
 
 Voice::~Voice() {
     Shutdown();
+}
+
+bool Voice::IsReady() const {
+    return m_context != nullptr;
 }
 
 bool Voice::Init(HWND notifyWnd, UINT notifyMsg, std::wstring* error) {
@@ -267,3 +324,5 @@ void Voice::HandleRecognition(ISpRecoResult* result, std::vector<VoiceEvent>& ou
     }
     out.push_back(std::move(e));
 }
+
+#endif  // AUDIOSWITCH_DEMO

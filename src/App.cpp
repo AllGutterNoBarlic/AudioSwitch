@@ -77,6 +77,18 @@ wchar_t GlyphFor(const AudioDevice& d, Flow flow) {
     }
 }
 
+bool TakeHotkey(HWND hwnd, int id, const Hotkey& key) {
+#ifdef AUDIOSWITCH_DEMO
+    // Demo builds take no keys: they run next to an everyday copy, which has them.
+    (void)hwnd;
+    (void)id;
+    (void)key;
+    return true;
+#else
+    return RegisterHotKey(hwnd, id, key.mods | MOD_NOREPEAT, key.vk) != FALSE;
+#endif
+}
+
 std::wstring Quote(const std::wstring& s) {
     return L"“" + s + L"”";
 }
@@ -568,7 +580,7 @@ std::vector<Hotkey> App::RegisterHotkeys(const Settings& settings) {
     std::vector<std::wstring> names;
     for (const Entry& e : entries) {
         if (!e.key.IsSet()) continue;
-        if (!RegisterHotKey(m_hwnd, e.id, e.key.mods | MOD_NOREPEAT, e.key.vk)) {
+        if (!TakeHotkey(m_hwnd, e.id, e.key)) {
             util::Log(L"Shortcut %s unavailable (error %u)", e.key.ToConfig().c_str(), GetLastError());
             taken.push_back(e.key);
             names.push_back(e.key.ToDisplay());
