@@ -19,7 +19,7 @@ It's one small program that sits in the notification area, using a few MB of mem
 
 ## Download
 
-1. Get `AudioSwitch-x64.zip` from [Releases](../../releases/latest) (`AudioSwitch-ARM64.zip` for an ARM PC).
+1. Get `AudioSwitch-x64.zip` from [Releases](../../releases/latest).
 2. Unzip it anywhere and run `AudioSwitch.exe`. There's nothing to install.
 3. In the Settings window that opens, tick the devices you switch between.
 
@@ -65,7 +65,7 @@ Settings works with the keyboard and screen readers, and follows your light, dar
 
 Set **Sound** to **Say name** and turn on **Natural voice** to hear device names in a natural AI voice ([Kitten TTS](https://huggingface.co/KittenML/kitten-tts-2-nano)), with ten voices to pick from.
 
-It's a one-time 49 MB download (114 MB on ARM64), checked against hashes built into AudioSwitch, and it runs offline on your PC after that. It needs the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist), which most PCs already have. Turn it off and Settings offers to delete its files.
+It's a one-time 49 MB download, checked against hashes built into AudioSwitch, and it runs offline on your PC after that. It needs the [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist), which most PCs already have. Turn it off and Settings offers to delete its files.
 
 ## Privacy
 

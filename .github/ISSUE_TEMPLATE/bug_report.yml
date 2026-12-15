@@ -40,17 +40,6 @@ body:
     validations:
       required: true
 
-  - type: dropdown
-    id: arch
-    attributes:
-      label: Which download
-      options:
-        - x64
-        - ARM64
-        - Built it myself
-    validations:
-      required: true
-
   - type: textarea
     id: devices
     attributes:

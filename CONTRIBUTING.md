@@ -4,7 +4,7 @@ Bug reports and ideas are welcome in [Issues](../../issues). For a security prob
 
 ## Building
 
-You need Visual Studio 2022 (or the Build Tools) with the **Desktop development with C++** workload, and CMake 3.21 or later. For ARM64, also add the MSVC ARM64 build tools in the Visual Studio Installer.
+You need Visual Studio 2022 (or the Build Tools) with the **Desktop development with C++** workload, and CMake 3.21 or later.
 
 ```powershell
 cmake -S . -B build -A x64
@@ -12,7 +12,7 @@ cmake --build build --config Release
 build\Release\AudioSwitchTests.exe
 ```
 
-For ARM64, use `-A ARM64`. Tests that need the speech recognizer can be skipped with `AudioSwitchTests.exe --no-voice`.
+Tests that need the speech recognizer can be skipped with `AudioSwitchTests.exe --no-voice`.
 
 To run a build next to the copy you use every day, configure it with `-DAUDIOSWITCH_DEV_INSTANCE=ON`. It then has its own settings folder (`%APPDATA%\AudioSwitch Dev`), startup entry and instance lock; give it a different panel shortcut in its Settings. In such a build, setting the `AUDIOSWITCH_THEME` environment variable to `light`, `dark` or `contrast` overrides the Windows theme (`contrast` shows the Aquatic contrast theme).
 
