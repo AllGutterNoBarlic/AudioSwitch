@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 1.0.1 (2026-12-14)
+## 1.0.1 (2026-12-15)
 
 The first public release, with fixes from a full review.
 
