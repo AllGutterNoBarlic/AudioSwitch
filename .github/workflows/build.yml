@@ -17,13 +17,9 @@ concurrency:
 
 jobs:
   build:
-    name: Build (${{ matrix.arch }})
+    name: Build
     runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x64, ARM64]
 
     steps:
       # Actions are pinned to a commit; Dependabot proposes updates.
@@ -40,14 +36,13 @@ jobs:
           if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG doesn't match CMakeLists.txt version $version" }
 
       - name: Configure
-        run: cmake -S . -B build -A ${{ matrix.arch }}
+        run: cmake -S . -B build -A x64
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
       # The runner has no speech recognizer, so only the unit tests run here.
       - name: Test
-        if: matrix.arch == 'x64'
         run: build\Release\AudioSwitchTests.exe --no-voice
 
       - name: Package
@@ -65,12 +60,12 @@ jobs:
           $readme = $readme -replace '\]\((?!https?:|#)([^)]+)\)', "]($repo/blob/${{ github.sha }}/`$1)"
           $readme = $readme.Replace("$repo/blob/${{ github.sha }}/../../", "$repo/")
           Set-Content dist\README.md $readme -Encoding utf8 -NoNewline
-          Compress-Archive -Path dist\* -DestinationPath AudioSwitch-${{ matrix.arch }}.zip
+          Compress-Archive -Path dist\* -DestinationPath AudioSwitch-x64.zip
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: AudioSwitch-${{ matrix.arch }}
-          path: AudioSwitch-${{ matrix.arch }}.zip
+          name: AudioSwitch-x64
+          path: AudioSwitch-x64.zip
 
   release:
     name: Release
@@ -105,7 +100,7 @@ jobs:
 
           ## Install
 
-          Download `AudioSwitch-x64.zip` (or `AudioSwitch-ARM64.zip` for an ARM PC), unzip it anywhere and run `AudioSwitch.exe`. It needs Windows 10 or 11 and no installer.
+          Download `AudioSwitch-x64.zip`, unzip it anywhere and run `AudioSwitch.exe`. It needs Windows 10 or 11 and no installer.
 
           AudioSwitch isn't code-signed, so Windows may say it protected your PC: choose **More info**, then **Run anyway**. To check the download, compare `Get-FileHash AudioSwitch-x64.zip` with `SHA256SUMS.txt`.
           EOF
