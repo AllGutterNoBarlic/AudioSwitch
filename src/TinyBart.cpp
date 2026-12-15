@@ -1,3 +1,5 @@
+// Runs KittenTTS's spelling-to-sound model (https://github.com/KittenML/KittenTTS,
+// Apache-2.0). Translated from Python to C++; see THIRD_PARTY_NOTICES.txt.
 #include "TinyBart.h"
 
 #include "KittenVoice.h"
@@ -72,8 +74,12 @@ bool TinyBart::LoadFromBytes(std::string bytes) {
         const json::Value* dtype = info.Find("dtype");
         const json::Value* offsets = info.Find("data_offsets");
         if (!dtype || dtype->string != "F32" || !offsets || offsets->array.size() != 2) continue;
-        const size_t begin = static_cast<size_t>(offsets->array[0].number);
-        const size_t end = static_cast<size_t>(offsets->array[1].number);
+        // Checked before the cast: a negative or huge double isn't a size_t.
+        const json::Value& first = offsets->array[0];
+        const json::Value& last = offsets->array[1];
+        if (!first.IsNumber() || !last.IsNumber() || !(first.number >= 0 && last.number <= 1e15)) return false;
+        const size_t begin = static_cast<size_t>(first.number);
+        const size_t end = static_cast<size_t>(last.number);
         if (begin > end || end > m_bytes.size() - m_dataStart || begin % 4) return false;
         m_tensors[name] = {begin, end};
     }
@@ -83,9 +89,7 @@ bool TinyBart::LoadFromBytes(std::string bytes) {
 const float* TinyBart::Tensor(const std::string& name, size_t count) const {
     const auto it = m_tensors.find(name);
     if (it == m_tensors.end() || it->second.second - it->second.first != count * sizeof(float)) return nullptr;
-    // The data section starts 8 + header bytes in; float reads go through memcpy-safe
-    // alignment because std::string's buffer is 16-byte aligned and the header is
-    // padded to a multiple of 8 by the format.
+    // Read in place: Bind() checks that every tensor starts on a 4-byte boundary.
     return reinterpret_cast<const float*>(m_bytes.data() + m_dataStart + it->second.first);
 }
 

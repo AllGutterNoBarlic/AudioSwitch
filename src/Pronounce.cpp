@@ -1,3 +1,7 @@
+// Ported from misaki's English grapheme-to-phoneme rules (https://github.com/hexgrad/misaki)
+// and KittenTTS's text normalisation (https://github.com/KittenML/KittenTTS), both
+// Apache-2.0. Translated from Python to C++ and changed for device names; see
+// THIRD_PARTY_NOTICES.txt.
 #include "Pronounce.h"
 
 #include "Common.h"

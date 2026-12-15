@@ -118,7 +118,7 @@ void Log(const wchar_t* fmt, ...) {
     HANDLE file = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
-    char utf8[2400];
+    char utf8[sizeof(line) / sizeof(line[0]) * 3];
     int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
     if (bytes > 1) {
         DWORD written = 0;

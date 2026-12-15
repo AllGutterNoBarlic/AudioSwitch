@@ -449,6 +449,10 @@ void SettingsWindow::StartRecording(int which) {
     m_recordHint.clear();
     m_shortcutError.clear();
     m_app.SuspendHotkeys();  // so the current shortcut can be typed here
+    // Started by a screen reader or voice control, the window may be in the
+    // background: bring it forward so the keys come here, and so leaving it
+    // gives the shortcuts back.
+    SetForegroundWindow(m_hwnd);
     SetFocus(m_hwnd);
     Invalidate();
 }
@@ -1440,6 +1444,14 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 Invalidate();
                 return 0;
             }
+            // A tap or a quick click can come before the paint that shows what
+            // the pointer is over, such as a row's rename pencil: lay that out first.
+            const Target under = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (under != m_hot) {
+                m_hot = under;
+                Invalidate();
+            }
+            EnsureLayout();
             const Target target = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             if (m_recording >= 0 && !(target.kind == Kind::Hotkey && target.a == m_recording)) StopRecording();
             m_pressed = target;
@@ -1493,7 +1505,7 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 OnRecordKey(static_cast<UINT>(wp));
                 return 0;
             }
-            if (msg == WM_KEYDOWN && OnKey(static_cast<UINT>(wp))) return 0;
+            if (msg == WM_KEYDOWN && OnKey(static_cast<UINT>(wp), (lp & 0x40000000) != 0)) return 0;
             break;
         case WM_KEYUP:
         case WM_SYSKEYUP:
@@ -1592,7 +1604,7 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(m_hwnd, msg, wp, lp);
 }
 
-bool SettingsWindow::OnKey(UINT vk) {
+bool SettingsWindow::OnKey(UINT vk, bool repeat) {
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     switch (vk) {
         case VK_TAB:
@@ -1617,7 +1629,8 @@ bool SettingsWindow::OnKey(UINT vk) {
             return false;
         case VK_SPACE:
         case VK_RETURN:
-            if (m_focus.kind != Kind::None) {
+            // Held down, a toggle would flip on every repeat.
+            if (m_focus.kind != Kind::None && !repeat) {
                 m_keyboardCues = true;
                 Activate(m_focus, true);
             }
@@ -2110,6 +2123,7 @@ void SettingsWindow::Paint() {
             if (rt->EndDraw() == D2DERR_RECREATE_TARGET) {
                 m_brush.Reset();
                 m_target.Reset();
+                InvalidateRect(m_hwnd, nullptr, FALSE);  // draw it again on a new target
             }
             GdiFlush();
             BitBlt(dc, 0, 0, m_dib.Width(), m_dib.Height(), m_dib.Dc(), 0, 0, SRCCOPY);

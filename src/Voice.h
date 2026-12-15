@@ -23,6 +23,7 @@ struct VoiceEvent {
     std::wstring text;
     float confidence = 0.0f;
     HRESULT error = S_OK;
+    ULONGLONG startTick = 0;  // Recognized: GetTickCount64() when the words began
 };
 
 // Command-and-control speech recognition on Windows' built-in offline engine
@@ -43,6 +44,7 @@ public:
 
     bool IsReady() const;
     bool IsListening() const { return m_listening; }
+    bool HasCommands() const { return m_grammar != nullptr; }
     std::wstring EngineName() const { return m_engineName; }
 
     bool SetPhrases(const std::vector<VoicePhrase>& phrases);

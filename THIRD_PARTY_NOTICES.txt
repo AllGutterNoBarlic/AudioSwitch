@@ -5,6 +5,7 @@ ported from or built with the projects below.
 
 -------------------------------------------------------------------------------
 misaki - https://github.com/hexgrad/misaki
+Copyright (c) hexgrad and the misaki contributors.
 Licensed under the Apache License, Version 2.0 (the full text is below).
 
 src/Pronounce.cpp contains a C++ port of misaki's English grapheme-to-phoneme
@@ -14,6 +15,7 @@ spaCy's word tags.
 
 -------------------------------------------------------------------------------
 KittenTTS - https://github.com/KittenML/KittenTTS
+Copyright (c) KittenML and the KittenTTS contributors.
 Licensed under the Apache License, Version 2.0 (the full text is below).
 
 src/Pronounce.cpp contains a C++ port of KittenTTS's text normalisation

@@ -119,12 +119,17 @@ void TestSpeakableNames() {
     CHECK(SpeakableName(L"(2- USB Audio)") == L"");
     CHECK(SpeakableName(L"2") == L"");
     CHECK(SpeakableName(L"") == L"");
+    // Names in other alphabets are commands too.
+    CHECK(SpeakableName(L"Динамики (USB Audio)") == L"динамики");
+    CHECK(SpeakableName(L"Café Speakers") == L"café speakers");
+    CHECK(SpeakableName(L"スピーカー") == L"スピーカー");
 
     CHECK(CleanAdapterName(L"2- Arctis Nova 7P") == L"Arctis Nova 7P");
     CHECK(CleanAdapterName(L"12- USB Audio") == L"USB Audio");
     CHECK(CleanAdapterName(L"Realtek(R) Audio") == L"Realtek(R) Audio");
     CHECK(CleanAdapterName(L"7.1 Surround") == L"7.1 Surround");
     CHECK(CleanAdapterName(L"3-") == L"3-");
+    CHECK(CleanAdapterName(L"3-in-1 Dock") == L"3-in-1 Dock");  // only Windows' "N- " is a prefix
     CHECK(CleanAdapterName(L"") == L"");
 }
 
@@ -198,6 +203,24 @@ void TestSettingsRoundTrip() {
     DWORD written = 0;
     WriteFile(file, text.data(), static_cast<DWORD>(text.size() * sizeof(wchar_t)), &written, nullptr);
     CloseHandle(file);
+    CHECK(store.Load().holdHotkey == defaults.holdHotkey);
+
+    // Hand-edited shortcuts follow Settings' rules: no bare letters, no repeats.
+    const std::wstring edited =
+        L"\xFEFF[Shortcuts]\r\nHold=A\r\nSwitchPlayback=Win+Shift+A\r\nSwitchMicrophone=F8\r\n"
+        L"[Voice]\r\nPlaybackWords=flip\r\n";
+    file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    WriteFile(file, edited.data(), static_cast<DWORD>(edited.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(file);
+    Settings h = store.Load();
+    CHECK(h.holdHotkey == defaults.holdHotkey);  // "A" alone: the default instead
+    CHECK(!h.outputHotkey.IsSet());              // the same as the hold shortcut
+    CHECK(h.inputHotkey == (Hotkey{0, VK_F8}));  // F keys work alone
+
+    // A line break in the words can't add lines to the file.
+    h.outputWords = {L"flip\r\nHold=A"};
+    CHECK(store.Save(h));
     CHECK(store.Load().holdHotkey == defaults.holdHotkey);
     DeleteFileW(path.c_str());
 }

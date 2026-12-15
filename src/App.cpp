@@ -32,7 +32,8 @@ constexpr int kTrayRetries = 20;
 constexpr ULONGLONG kTapMs = 350;            // a shorter press listens hands-free
 constexpr ULONGLONG kHandsFreeMs = 5000;     // how long a tap listens
 constexpr ULONGLONG kFollowUpMs = 1500;      // after a hands-free switch, for "mic" etc.
-constexpr ULONGLONG kHandsFreeMaxMs = 12000; // hands-free never listens longer than this
+constexpr ULONGLONG kHandsFreeMaxMs = 12000; // hands-free follow-ups never reach past this
+constexpr ULONGLONG kOwnVoiceTailMs = 300;   // our voice's echo, and the engine's timing slack
 constexpr ULONGLONG kLingerQuietMs = 250;    // after release, if nobody is talking
 constexpr ULONGLONG kLingerMaxMs = 2000;     // after release, to finish a phrase
 constexpr ULONGLONG kMaxHoldMs = 60000;      // a stuck key can't keep the mic open
@@ -122,7 +123,7 @@ int App::Run(HINSTANCE instance, const LaunchOptions& options) {
     bool firstRun = !m_store.Exists();
     m_settings = m_store.Load();
     // If the file can't be written (read-only folder), don't greet the user
-    // as new on every launch; ApplySettings reports the problem on OK.
+    // as new on every launch; ApplySettings reports the problem.
     if (firstRun) firstRun = m_store.Save(m_settings);
     util::Log(L"Starting. Settings: %s%s", m_store.Path().c_str(), firstRun ? L" (new)" : L"");
     startup::RepairPath();
@@ -162,7 +163,7 @@ int App::Run(HINSTANCE instance, const LaunchOptions& options) {
               m_inputs.size(), m_defaultOutput.c_str(), m_defaultInput.c_str());
     if (!m_tray.Add(m_hwnd, WM_APP_TRAY, m_trayIcon, m_trayTip)) {
         util::Log(L"Tray icon not added yet; retrying");
-        SetTimer(m_hwnd, kTimerTrayRetry, kTrayRetryMs, nullptr);
+        StartTrayRetry();
     }
 
     if (!RegisterHotkeys(m_settings).empty())
@@ -227,9 +228,9 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         UpdateTray(true);
         if (m_tray.Readd()) {
             KillTimer(m_hwnd, kTimerTrayRetry);
+            m_trayRetrying = false;
         } else {  // the new taskbar isn't taking icons yet
-            m_trayRetries = 0;
-            SetTimer(m_hwnd, kTimerTrayRetry, kTrayRetryMs, nullptr);
+            StartTrayRetry();
         }
         return 0;
     }
@@ -307,6 +308,7 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 m_overlay.OnThemeChanged();
                 UpdateTray(true);
             }
+            if (wp == SPI_SETWORKAREA) m_overlay.Reposition();  // the taskbar moved or resized
             return 0;
 
         case WM_SYSCOLORCHANGE:  // a contrast theme's colors changed
@@ -317,6 +319,7 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED:
             UpdateTray(true);
+            m_overlay.Reposition();
             return 0;
 
         case WM_POWERBROADCAST:
@@ -366,7 +369,10 @@ void App::RefreshDevices() {
     if (namesChanged) PrepareNaturalVoice();  // a new device's name, ready before it is first said
     m_defaultOutput = m_devices.GetDefaultId(Flow::Output);
     m_defaultInput = m_devices.GetDefaultId(Flow::Input);
-    if (oldInput != m_defaultInput) m_devices.ResetInputMeter();
+    if (oldInput != m_defaultInput) {
+        m_devices.ResetInputMeter();
+        m_voice.RestartAudio();  // listen on the new default microphone, as the meter does
+    }
     UpdateTray();
     if (m_overlay.IsVisible()) m_overlay.Update(BuildOverlay());
     if (m_settingsWindow) m_settingsWindow->Refresh();
@@ -503,17 +509,23 @@ App::Result App::SwitchTo(Flow flow, const std::wstring& id) {
     }
     util::Log(L"Switched %s to %s", flow == Flow::Output ? L"playback" : L"recording", name.c_str());
     current = id;
+    bool stoppedListening = false;
     if (flow == Flow::Output) {
         m_highlightOutput = true;
     } else {
         m_highlightInput = true;
         m_devices.ResetInputMeter();
-        m_voice.RestartAudio();  // keep listening on the microphone just chosen
+        if (!m_voice.RestartAudio()) {  // keep listening on the microphone just chosen
+            util::Log(L"Voice: couldn't listen on the new microphone");
+            stoppedListening = true;
+        }
     }
     UpdateTray();
     r.outcome = Outcome::Switched;
     // The highlighted row already shows the device; keep the status short.
-    r.message = flow == Flow::Output ? L"Playback switched" : L"Microphone switched";
+    r.message = flow == Flow::Output ? L"Playback switched"
+                : stoppedListening   ? L"Microphone switched. Couldn't listen on it"
+                                     : L"Microphone switched";
     r.spoken = {name};
     return r;
 }
@@ -694,7 +706,9 @@ void App::StartListening() {
     }
     if (!listening)
         SetStatus(m_voiceError.empty() ? OverlayStatus::Error : OverlayStatus::Warning,
-                  m_voiceError.empty() ? L"Couldn't open the microphone" : m_voiceError);
+                  !m_voiceError.empty()        ? m_voiceError
+                  : !m_voice.HasCommands() && m_voice.IsReady() ? L"Couldn't set up the voice commands"
+                                                                : L"Couldn't open the microphone");
     if (m_overlay.IsVisible()) m_overlay.Update(BuildOverlay());  // level meter on
     m_messageShownAt = 0;
     SetTimer(m_hwnd, kTimerKeyPoll, 20, nullptr);
@@ -705,6 +719,7 @@ void App::OnKeyPoll() {
         KillTimer(m_hwnd, kTimerKeyPoll);
         return;
     }
+    NoteOwnVoice();
     const ULONGLONG held = GetTickCount64() - m_sessionStart;
     const bool down = (GetAsyncKeyState(static_cast<int>(m_triggerVk)) & 0x8000) != 0;
     // Key already up the first time we look: it was released while the
@@ -730,7 +745,12 @@ void App::OnKeyPoll() {
     SetTimer(m_hwnd, kTimerSession, 40, nullptr);
 }
 
+void App::NoteOwnVoice() {
+    if (m_feedback.IsSpeaking()) m_ownVoiceAt = GetTickCount64();
+}
+
 void App::OnSessionTick() {
+    NoteOwnVoice();
     const ULONGLONG now = GetTickCount64();
     const bool busy = m_phraseActive || m_soundActive;
     if (m_session == Session::Lingering) {
@@ -832,9 +852,17 @@ void App::SetVoiceEnabled(bool enabled) {
     ScheduleIdle();
 }
 
+void App::StartTrayRetry() {
+    m_trayRetries = 0;
+    if (m_trayRetrying) return;
+    m_trayRetrying = true;
+    SetTimer(m_hwnd, kTimerTrayRetry, kTrayRetryMs, nullptr);
+}
+
 void App::RetryTray() {
     if (m_tray.IsAdded() || m_tray.Readd() || ++m_trayRetries >= kTrayRetries) {
         KillTimer(m_hwnd, kTimerTrayRetry);
+        m_trayRetrying = false;
         util::Log(m_tray.IsAdded() ? L"Tray icon added" : L"Tray icon could not be added");
     }
 }
@@ -844,7 +872,7 @@ void App::ScheduleIdle() {
 }
 
 void App::OnIdle() {
-    if (m_session != Session::Idle || m_settingsWindow || m_overlay.IsVisible()) {
+    if (m_session != Session::Idle || m_settingsWindow || m_overlay.IsVisible() || m_feedback.IsSpeaking()) {
         ScheduleIdle();  // still in use; look again later
         return;
     }
@@ -902,8 +930,10 @@ void App::RebuildGrammar() {
         if (add(name, id)) m_voiceTargets.push_back({entry.outputId, entry.inputId});
     }
 
-    if (!m_voice.SetPhrases(phrases)) util::Log(L"Voice: couldn't build the command list");
-    m_grammarDirty = false;
+    if (m_voice.SetPhrases(phrases))
+        m_grammarDirty = false;
+    else
+        util::Log(L"Voice: couldn't build the command list");  // tried again next time
 }
 
 void App::OnSpeechEvents() {
@@ -922,7 +952,7 @@ void App::OnSpeechEvents() {
                 break;
             case VoiceEvent::Type::Recognized:
                 m_phraseActive = false;
-                if (active) OnVoiceCommand(e.id);
+                if (active) OnVoiceCommand(e.id, e.startTick);
                 break;
             case VoiceEvent::Type::NotUnderstood:
                 m_phraseActive = false;
@@ -936,17 +966,24 @@ void App::OnSpeechEvents() {
                 m_phraseActive = m_soundActive = false;
                 if (active && FAILED(e.error)) {
                     util::Log(L"Microphone stream failed: 0x%08X", e.error);
-                    SetStatus(OverlayStatus::Error, L"Can't use the microphone. Check Windows privacy settings.");
+                    SetStatus(OverlayStatus::Error, e.error == E_ACCESSDENIED
+                                                        ? L"Can't use the microphone. Check Windows privacy settings."
+                                                        : L"The microphone stopped. Is it still connected?");
                 }
                 break;
         }
     }
 }
 
-void App::OnVoiceCommand(UINT id) {
+void App::OnVoiceCommand(UINT id, ULONGLONG startTick) {
     // With spoken feedback, the microphone can hear our own voice saying a
-    // device name. Never act on that.
-    if (m_feedback.IsSpeaking()) return;
+    // device name. Never act on that: the engine reports words a moment after
+    // they end, so also ignore words that began while we were talking.
+    NoteOwnVoice();
+    if (m_feedback.IsSpeaking() || (m_ownVoiceAt && startTick <= m_ownVoiceAt + kOwnVoiceTailMs)) {
+        util::Log(L"Voice: ignored, it began while AudioSwitch was talking");
+        return;
+    }
     if (id == kCmdCancel) {
         EndSession(true);
         return;
@@ -961,7 +998,8 @@ void App::OnVoiceCommand(UINT id) {
     else
         RunCommand(id, Trigger::Voice);
     // Hands-free: after a switch, a moment for a follow-up command, then
-    // close. Never past a hard limit, so the mic can't stay open by itself.
+    // close. Follow-ups never reach past a hard limit, so the mic can't stay
+    // open by itself.
     if (m_session == Session::HandsFree && m_status == OverlayStatus::Success)
         m_handsFreeDeadline = std::min(GetTickCount64() + kFollowUpMs, m_sessionStart + kHandsFreeMaxMs);
 }
@@ -1000,9 +1038,13 @@ void App::UpdateTray(bool forceIcon) {
                 (output ? DisplayName(*output, Flow::Output) : std::wstring(L"none")) + L"\nMicrophone: " +
                 (input ? DisplayName(*input, Flow::Input) : std::wstring(L"none"));
     m_tray.Update(m_trayIcon, m_trayTip);
+    // The shell can drop the icon when it's busy (after sleep, under load).
+    if (m_tray.IsWanted() && !m_tray.IsAdded()) StartTrayRetry();
 }
 
 void App::ShowTrayMenu(POINT anchor) {
+    // One key press can bring both NIN_KEYSELECT and NIN_SELECT.
+    if (m_trayMenuOpen) return;
     RefreshDevices();
     // Copies: the lists may change while the menu is open.
     const std::vector<AudioDevice> outputs = m_outputs;
@@ -1039,9 +1081,11 @@ void App::ShowTrayMenu(POINT anchor) {
     // Required for the menu to close when clicking elsewhere.
     SetForegroundWindow(m_hwnd);
     const UINT align = GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
+    m_trayMenuOpen = true;
     const UINT command = static_cast<UINT>(TrackPopupMenuEx(
         menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | align, anchor.x, anchor.y, m_hwnd,
         nullptr));
+    m_trayMenuOpen = false;
     PostMessageW(m_hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 

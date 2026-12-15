@@ -20,6 +20,7 @@ public:
     // A Windows notification (toast) from the tray icon.
     void Notify(const std::wstring& title, const std::wstring& text, bool warning = false);
     bool IsAdded() const { return m_added; }
+    bool IsWanted() const { return m_data.hWnd != nullptr; }  // Add() was called
 
 private:
     NOTIFYICONDATAW m_data = {};

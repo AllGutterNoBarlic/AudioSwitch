@@ -147,11 +147,23 @@ Settings SettingsStore::Load() const {
     if (ini.Has(L"Shortcuts", L"Hold")) {
         const std::wstring text = util::Trim(ini.Str(L"Shortcuts", L"Hold"));
         const Hotkey parsed = Hotkey::FromConfig(text);
-        if (text.empty() || parsed.IsSet()) s.holdHotkey = parsed;
-        else util::Log(L"Settings: can't read Hold=%s, using %s", text.c_str(), s.holdHotkey.ToConfig().c_str());
+        if (text.empty() || (parsed.IsSet() && Hotkey::IsAllowed(parsed.mods, parsed.vk))) s.holdHotkey = parsed;
+        else util::Log(L"Settings: can't use Hold=%s, using %s", text.c_str(), s.holdHotkey.ToConfig().c_str());
     }
     s.outputHotkey = Hotkey::FromConfig(ini.Str(L"Shortcuts", L"SwitchPlayback"));
     s.inputHotkey = Hotkey::FromConfig(ini.Str(L"Shortcuts", L"SwitchMicrophone"));
+    // A hand-edited file gets the same rules as Settings: a bare letter would
+    // stop that key typing in every app, and one key can't do two things.
+    auto check = [](Hotkey& key, const wchar_t* name, std::initializer_list<const Hotkey*> taken) {
+        if (!key.IsSet()) return;
+        bool ok = Hotkey::IsAllowed(key.mods, key.vk);
+        for (const Hotkey* other : taken) ok = ok && !(key == *other);
+        if (ok) return;
+        util::Log(L"Settings: can't use %s=%s", name, key.ToConfig().c_str());
+        key = {};
+    };
+    check(s.outputHotkey, L"SwitchPlayback", {&s.holdHotkey});
+    check(s.inputHotkey, L"SwitchMicrophone", {&s.holdHotkey, &s.outputHotkey});
 
     s.outputCycle = util::Split(ini.Str(L"Devices", L"Playback"), L'|');
     s.inputCycle = util::Split(ini.Str(L"Devices", L"Recording"), L'|');
@@ -193,8 +205,8 @@ bool SettingsStore::Save(const Settings& s) const {
     text += L"Recording=" + util::Join(s.inputCycle, L"|") + L"\r\n";
     text += L"\r\n[Voice]\r\n";
     text += std::wstring(L"Enabled=") + (s.voiceEnabled ? L"1" : L"0") + L"\r\n";
-    text += L"PlaybackWords=" + util::Join(s.outputWords, L", ") + L"\r\n";
-    text += L"MicrophoneWords=" + util::Join(s.inputWords, L", ") + L"\r\n";
+    text += L"PlaybackWords=" + Sanitize(util::Join(s.outputWords, L", ")) + L"\r\n";
+    text += L"MicrophoneWords=" + Sanitize(util::Join(s.inputWords, L", ")) + L"\r\n";
     text += L"\r\n[Feedback]\r\n";
     text += L"Sound=" + ToString(s.sound) + L"\r\n";
     text += std::wstring(L"NaturalVoice=") + (s.naturalVoice ? L"1" : L"0") + L"\r\n";

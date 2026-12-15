@@ -1,5 +1,9 @@
 # AudioSwitch
 
+[![Build](https://github.com/AllGutterNoBarlic/AudioSwitch/actions/workflows/build.yml/badge.svg)](https://github.com/AllGutterNoBarlic/AudioSwitch/actions/workflows/build.yml)
+[![Latest release](https://img.shields.io/github/v/release/AllGutterNoBarlic/AudioSwitch)](https://github.com/AllGutterNoBarlic/AudioSwitch/releases/latest)
+[![MIT License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 Switch your Windows speakers, headphones and microphone with one shortcut and one word.
 
 <p align="center">
@@ -30,6 +34,14 @@ AudioSwitch is a single small program with nothing to install. It sits in the no
 2. Run it. Settings opens the first time so you can tick the devices you switch between.
 3. Leave **Start with Windows** on if you want it always ready.
 
+AudioSwitch isn't code-signed, so the first time you run it Windows may say it protected your PC. Choose **More info**, then **Run anyway**. To check that your download is the one built here, compare its hash with `SHA256SUMS.txt` from the same release:
+
+```powershell
+Get-FileHash AudioSwitch-x64.zip
+```
+
+It runs as you, without administrator rights, and needs no installer.
+
 To make it portable, put an empty `settings.ini` next to `AudioSwitch.exe`; settings are then kept there instead of in `%APPDATA%\AudioSwitch`.
 
 Requires Windows 10 or 11 (x64 or ARM64).
@@ -49,12 +61,16 @@ Requires Windows 10 or 11 (x64 or ARM64).
 | Click a row in the panel | Playback or the microphone moves to the next device. The gear opens Settings |
 | Click the tray icon | Pick a device directly, switch, turn voice on or off, open Settings |
 
-All the words can be changed in Settings. The defaults are:
+The playback and microphone words can be changed in Settings. The defaults are:
 
 - Playback: *switch, swap, output, switch output*
 - Microphone: *microphone, mic, input, switch microphone, switch mic*
+
+These always work too:
+
 - Both: *both, switch both*
 - Close: *cancel, never mind, close*
+- Settings: *settings, open settings*
 
 When you switch the microphone, the panel keeps listening on the new one.
 
@@ -119,7 +135,21 @@ The Windows voice reads device names clearly, but it sounds robotic. Turn on **N
 - **English.** The voices read English. Names in other languages or with unusual spellings are guessed at; a nickname spelled the way it sounds fixes them.
 - **Removing it.** Turn it off, and Settings offers to delete its files. They are in `%LOCALAPPDATA%\AudioSwitch\Voice`, or the `Voice` folder next to a portable `AudioSwitch.exe`.
 
-If something goes wrong, such as a failed download, the setting says what happened, and the Windows voice speaks until it's fixed.
+If something goes wrong, such as a failed download, the setting says what happened, and the Windows voice speaks until it's fixed. It doesn't make new clips while AudioSwitch runs as administrator.
+
+## Troubleshooting
+
+- **The shortcut does nothing.** Another app may already use it; AudioSwitch says so when it starts. Pick another in Settings.
+- **Clicking a row says "No other playback device to switch to".** Only one device is ticked for it in Settings. Tick the devices to switch between, or untick them all to go through everything that's connected.
+- **Calls stay on the old device.** Turn on **Switch calls too**. A call app set to one particular device, rather than to the Windows default, keeps using that one.
+- **My antivirus blocks it.** New programs that aren't code-signed are sometimes flagged by mistake. Check the download against `SHA256SUMS.txt` (see [Install](#install)), and report the false positive to your antivirus maker.
+- **Something else.** Start it with `AudioSwitch.exe --log` (close the running one first) and look at `%TEMP%\AudioSwitch.log`, or [open an issue](../../issues/new/choose).
+
+## Uninstall
+
+1. In Settings, turn off **Start with Windows**.
+2. Close AudioSwitch from its tray menu (**Exit**).
+3. Delete `AudioSwitch.exe`, and the folders `%APPDATA%\AudioSwitch` (settings) and `%LOCALAPPDATA%\AudioSwitch` (the natural voice, if you downloaded it).
 
 ## Privacy
 
@@ -163,6 +193,10 @@ The pictures in this README come from a demo build with made-up devices; see [do
 | Settings file and Start with Windows | `src/Settings.cpp` |
 
 `IPolicyConfig` is not a documented API, but it has been stable since Windows 7 and is what most audio switchers use.
+
+## Contributing
+
+Bug reports and ideas are welcome in [Issues](../../issues). To report a security problem privately, see [SECURITY.md](SECURITY.md). Changes in each release are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

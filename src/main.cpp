@@ -44,24 +44,41 @@ bool ParseArgs(LaunchOptions& options) {
     return ok;
 }
 
-// Hands the command to the instance that is already running.
-void ForwardToRunningInstance(const LaunchOptions& options) {
-    RemoteCommand command = options.command;
-    if (command == RemoteCommand::None) {
-        if (options.startup) return;            // started twice at sign-in: nothing to do
-        command = RemoteCommand::OpenSettings;  // launched again by hand: show Settings
-    }
-    // The first instance may still be creating its window.
+// The running instance's window. It may still be creating it.
+HWND FindRunningInstance() {
     for (int attempt = 0; attempt < 40; ++attempt) {
-        if (HWND hwnd = FindWindowW(kMainWindowClass, nullptr)) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(hwnd, &pid);
-            AllowSetForegroundWindow(pid);  // so Settings can come to the front
-            PostMessageW(hwnd, WM_APP_COMMAND, static_cast<WPARAM>(command), 0);
-            return;
-        }
+        if (HWND hwnd = FindWindowW(kMainWindowClass, nullptr)) return hwnd;
         Sleep(50);
     }
+    return nullptr;
+}
+
+// Hands the command to the instance that is already running. False if that
+// instance is closing: it has no window, or it ends just after.
+bool ForwardToRunningInstance(const LaunchOptions& options) {
+    HWND hwnd = FindRunningInstance();
+    if (!hwnd) return false;
+    RemoteCommand command = options.command;
+    // Started twice at sign-in: nothing to pass on. Launched again by hand: show Settings.
+    if (command == RemoteCommand::None && !options.startup) command = RemoteCommand::OpenSettings;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (command != RemoteCommand::None) {
+        AllowSetForegroundWindow(pid);  // so Settings can come to the front
+        PostMessageW(hwnd, WM_APP_COMMAND, static_cast<WPARAM>(command), 0);
+    }
+    bool running = true;
+    if (process) {
+        // "--exit" returns once it has closed, so a script can start a new
+        // copy next. Anything else makes sure it isn't closing: a start just
+        // after an "--exit" then takes its place.
+        const bool exit = command == RemoteCommand::Exit;
+        const DWORD wait = WaitForSingleObject(process, exit ? 10000 : 1000);
+        running = exit || wait != WAIT_OBJECT_0;
+        CloseHandle(process);
+    }
+    return running;
 }
 
 }  // namespace
@@ -86,13 +103,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ LPWSTR, 
         return 2;
     }
 
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, kMutexName);
-    const DWORD mutexError = GetLastError();
-    // ACCESS_DENIED: it exists but belongs to an instance running as administrator.
-    if ((mutex && mutexError == ERROR_ALREADY_EXISTS) || (!mutex && mutexError == ERROR_ACCESS_DENIED)) {
-        ForwardToRunningInstance(options);
+    HANDLE mutex = nullptr;
+    for (int attempt = 0;; ++attempt) {
+        mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+        const DWORD mutexError = GetLastError();
+        // ACCESS_DENIED: it exists but belongs to an instance running as administrator.
+        if (!(mutex && mutexError == ERROR_ALREADY_EXISTS) && !(!mutex && mutexError == ERROR_ACCESS_DENIED)) break;
         if (mutex) CloseHandle(mutex);
-        return 0;
+        mutex = nullptr;
+        if (ForwardToRunningInstance(options)) return 0;
+        // No window: the other instance is closing and keeps the lock until it
+        // has. Wait for it to go, then take its place.
+        if (attempt == 3) return 0;
     }
     if (options.command == RemoteCommand::Exit) {
         if (mutex) CloseHandle(mutex);

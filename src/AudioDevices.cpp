@@ -224,10 +224,17 @@ HRESULT AudioDevices::SetDefault(const std::wstring& id, bool includeCommunicati
         return hr;
     }
     hr = policy->SetDefaultEndpoint(id.c_str(), eConsole);
-    if (SUCCEEDED(hr)) hr = policy->SetDefaultEndpoint(id.c_str(), eMultimedia);
-    if (SUCCEEDED(hr) && includeCommunications) hr = policy->SetDefaultEndpoint(id.c_str(), eCommunications);
-    if (FAILED(hr)) util::Log(L"SetDefaultEndpoint failed: 0x%08X", hr);
-    return hr;
+    if (FAILED(hr)) {
+        util::Log(L"SetDefaultEndpoint failed: 0x%08X", hr);
+        return hr;
+    }
+    // The device is the default now. If another role refuses, say so in the
+    // log but don't report the switch as failed.
+    if (FAILED(hr = policy->SetDefaultEndpoint(id.c_str(), eMultimedia)))
+        util::Log(L"SetDefaultEndpoint (multimedia) failed: 0x%08X", hr);
+    if (includeCommunications && FAILED(hr = policy->SetDefaultEndpoint(id.c_str(), eCommunications)))
+        util::Log(L"SetDefaultEndpoint (communications) failed: 0x%08X", hr);
+    return S_OK;
 }
 
 float AudioDevices::GetInputPeak() {

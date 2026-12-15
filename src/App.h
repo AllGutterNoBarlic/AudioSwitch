@@ -122,7 +122,9 @@ private:
     void SetVoiceEnabled(bool enabled);
     void RebuildGrammar();
     void OnSpeechEvents();
-    void OnVoiceCommand(UINT id);
+    void OnVoiceCommand(UINT id, ULONGLONG startTick);
+    void NoteOwnVoice();
+    void StartTrayRetry();
 
     // Tray, menu, settings window
     void UpdateTray(bool forceIcon = false);
@@ -153,6 +155,9 @@ private:
     wchar_t m_trayGlyph = 0;
     D2D1_COLOR_F m_trayInk = {};
     int m_trayRetries = 0;
+    bool m_trayRetrying = false;
+    bool m_trayMenuOpen = false;
+    ULONGLONG m_ownVoiceAt = 0;  // when AudioSwitch was last heard talking
     Feedback m_feedback;
     NaturalVoice m_naturalVoice;
     NaturalVoice::State m_naturalVoiceState = NaturalVoice::State::Off;

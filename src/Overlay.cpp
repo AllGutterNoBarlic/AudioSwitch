@@ -141,6 +141,9 @@ LRESULT Overlay::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_LBUTTONDOWN:
             if (m_phase == Phase::FadingOut || m_phase == Phase::Hidden) return 0;
+            // A click without moving first still means the pointer is here:
+            // keep the panel up while it stays.
+            if (!m_hovered) StartHover();
             m_pressed = HitTest(lp);
             if (m_pressed != OverlayAction::None) SetCapture(m_hwnd);
             Render();
@@ -275,11 +278,22 @@ void Overlay::OnMouseMove(LPARAM clientPos) {
         POINT pt = {};
         GetCursorPos(&pt);
         if (pt.x == m_cursorAtShow.x && pt.y == m_cursorAtShow.y) return;
-        m_hovered = true;
-        TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, m_hwnd, 0};
-        TrackMouseEvent(&track);
+        StartHover();
     }
     SetHot(HitTest(clientPos));
+}
+
+void Overlay::StartHover() {
+    m_hovered = true;
+    TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, m_hwnd, 0};
+    TrackMouseEvent(&track);
+}
+
+void Overlay::Reposition() {
+    if (m_phase == Phase::Hidden) return;
+    PlaceOnMonitor();
+    Render();
+    Present();
 }
 
 void Overlay::OnMouseLeave() {
@@ -327,6 +341,7 @@ void Overlay::UpdateTimers() {
 }
 
 void Overlay::OnAnimationTick() {
+    if (m_phase == Phase::Hidden) return;  // a tick already queued when it hid
     const float scale = m_dpi / 96.0f;
     const float elapsed = static_cast<float>(GetTickCount64() - m_phaseStart);
     bool redraw = false;

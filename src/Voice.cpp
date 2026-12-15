@@ -309,6 +309,16 @@ void Voice::HandleRecognition(ISpRecoResult* result, std::vector<VoiceEvent>& ou
     const signed char level = phrase->Rule.Confidence;
     CoTaskMemFree(phrase);
 
+    // When the words began, to tell them apart from our own voice. SAPI gives
+    // a 32-bit tick count; widen it relative to now.
+    SPRECORESULTTIMES times = {};
+    const ULONGLONG now = GetTickCount64();
+    e.startTick = now;
+    if (SUCCEEDED(result->GetResultTimes(&times)) && times.dwTickCount) {
+        const DWORD ago = static_cast<DWORD>(now) - times.dwTickCount;
+        if (ago < 60000) e.startTick = now - ago;
+    }
+
     LPWSTR text = nullptr;
     if (SUCCEEDED(result->GetText(static_cast<ULONG>(SP_GETWHOLEPHRASE), static_cast<ULONG>(SP_GETWHOLEPHRASE), TRUE, &text, nullptr)) && text) {
         e.text = text;

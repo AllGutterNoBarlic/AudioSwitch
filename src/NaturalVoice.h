@@ -129,6 +129,7 @@ private:
     std::set<std::wstring> m_pending;   // queued or being rendered
     std::set<std::wstring> m_unsaved;   // rendered, but the clip couldn't be saved
     HANDLE m_helper = nullptr;
+    HANDLE m_helperJob = nullptr;  // ends the helper if AudioSwitch ends
     HANDLE m_helperWait = nullptr;
     ULONGLONG m_helperStarted = 0;
     std::vector<std::wstring> m_rendering;

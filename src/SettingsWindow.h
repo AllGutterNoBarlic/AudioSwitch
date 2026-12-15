@@ -209,7 +209,7 @@ private:
     const Hit* FindHit(const Target& target) const;
     void UpdateHot();
     void MoveFocus(int direction);
-    bool OnKey(UINT vk);
+    bool OnKey(UINT vk, bool repeat);
     bool IsHot(Kind kind, int a, int b = 0) const;
     bool IsFocused(const Target& target) const;
 

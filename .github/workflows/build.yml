@@ -10,25 +10,34 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request replaces a run still going.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: Build (${{ matrix.arch }})
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         arch: [x64, ARM64]
 
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to a commit; Dependabot proposes updates.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # A release's tag and the version in the exe must agree.
       - name: Check version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           $version = (Select-String -Path CMakeLists.txt -Pattern 'VERSION (\d+\.\d+\.\d+)').Matches[0].Groups[1].Value
-          if ("v$version" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} doesn't match CMakeLists.txt version $version" }
+          if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG doesn't match CMakeLists.txt version $version" }
 
       - name: Configure
         run: cmake -S . -B build -A ${{ matrix.arch }}
@@ -46,10 +55,19 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item build\Release\AudioSwitch.exe dist\
-          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.txt dist\
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.txt dist\
+          # The README's pictures and links point into the repository: make
+          # them full addresses so they work from the zip too.
+          $repo = "https://github.com/${{ github.repository }}"
+          $raw = "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}"
+          $readme = Get-Content README.md -Raw -Encoding utf8
+          $readme = $readme -replace '(src="|srcset=")docs/media/', "`$1$raw/docs/media/"
+          $readme = $readme -replace '\]\((?!https?:|#)([^)]+)\)', "]($repo/blob/${{ github.sha }}/`$1)"
+          $readme = $readme.Replace("$repo/blob/${{ github.sha }}/../../", "$repo/")
+          Set-Content dist\README.md $readme -Encoding utf8 -NoNewline
           Compress-Archive -Path dist\* -DestinationPath AudioSwitch-${{ matrix.arch }}.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: AudioSwitch-${{ matrix.arch }}
           path: AudioSwitch-${{ matrix.arch }}.zip
@@ -59,10 +77,16 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
@@ -70,9 +94,26 @@ jobs:
       - name: Checksums
         run: cd artifacts && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
 
-      - uses: softprops/action-gh-release@v2
+      # The notes are this version's section of CHANGELOG.md, plus how to install.
+      - name: Release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v v="${TAG#v}" '/^## / { if (inside) exit; inside = ($2 == v); next } inside' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then echo "CHANGELOG.md has nothing for ${TAG#v}" >&2; exit 1; fi
+          cat >> notes.md <<'EOF'
+
+          ## Install
+
+          Download `AudioSwitch-x64.zip` (or `AudioSwitch-ARM64.zip` for an ARM PC), unzip it anywhere and run `AudioSwitch.exe`. It needs Windows 10 or 11 and no installer.
+
+          AudioSwitch isn't code-signed, so Windows may say it protected your PC: choose **More info**, then **Run anyway**. To check the download, compare `Get-FileHash AudioSwitch-x64.zip` with `SHA256SUMS.txt`.
+          EOF
+          cat notes.md
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
             artifacts/*.zip
             artifacts/SHA256SUMS.txt
-          generate_release_notes: true
+          body_path: notes.md

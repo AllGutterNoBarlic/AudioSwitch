@@ -66,6 +66,7 @@ endif()
 
 target_compile_options(audioswitch_core PUBLIC
     /W4 /permissive- /utf-8 /Zc:__cplusplus /Zc:inline /EHsc /MP
+    /sdl /guard:cf  # security checks and Control Flow Guard
     $<$<CONFIG:Release,MinSizeRel>:/GL /Gy /Gw>)
 
 target_link_libraries(audioswitch_core PUBLIC
@@ -77,7 +78,12 @@ set_source_files_properties(src/KittenVoice.cpp src/MiniJson.cpp src/NaturalVoic
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release,MinSizeRel>:/O1>")
 
 target_link_options(audioswitch_core INTERFACE
+    /guard:cf
     $<$<CONFIG:Release,MinSizeRel>:/LTCG /OPT:REF /OPT:ICF>)
+# Hardware-enforced stack protection (CET shadow stacks) where the CPU has it.
+if(CMAKE_GENERATOR_PLATFORM STREQUAL "x64" OR (NOT CMAKE_GENERATOR_PLATFORM AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64"))
+    target_link_options(audioswitch_core INTERFACE /CETCOMPAT)
+endif()
 
 # ---------------------------------------------------------------------------
 # The app

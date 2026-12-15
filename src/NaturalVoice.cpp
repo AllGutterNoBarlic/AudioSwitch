@@ -472,6 +472,7 @@ void RunDownload(std::shared_ptr<NaturalVoice::Job> job) {
 
 NaturalVoice::~NaturalVoice() {
     Shutdown();
+    if (m_helperJob) CloseHandle(m_helperJob);
 }
 
 void NaturalVoice::Init(HWND hwnd, UINT message, std::wstring folder) {
@@ -724,8 +725,41 @@ void NaturalVoice::Prepare(const std::vector<std::wstring>& phrases) {
     StartHelper();
 }
 
+namespace {
+
+bool IsElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elevation = {};
+    DWORD size = 0;
+    const bool elevated =
+        GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) && elevation.TokenIsElevated;
+    CloseHandle(token);
+    return elevated;
+}
+
+}  // namespace
+
 void NaturalVoice::StartHelper() {
     if (m_helper || m_queue.empty()) return;
+    // The helper loads onnxruntime.dll from the voice folder, which any program
+    // you run can write to. As administrator, that would hand them admin rights.
+    if (IsElevated()) {
+        for (const std::wstring& phrase : m_queue) m_pending.erase(phrase);
+        m_queue.clear();
+        Fail(L"Not while running as administrator", L"Start AudioSwitch normally to use the natural voice.");
+        PostMessageW(m_hwnd, m_message, 0, 0);
+        return;
+    }
+    // If AudioSwitch ends, even by a crash, Windows ends the helper with it.
+    if (!m_helperJob && (m_helperJob = CreateJobObjectW(nullptr, nullptr)) != nullptr) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(m_helperJob, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            CloseHandle(m_helperJob);
+            m_helperJob = nullptr;
+        }
+    }
     const std::wstring clips = m_folder + L"\\clips";
     CreateDirectoryW(clips.c_str(), nullptr);
     CreateDirectoryW(ClipFolder().c_str(), nullptr);
@@ -742,8 +776,8 @@ void NaturalVoice::StartHelper() {
     si.dwFlags = STARTF_FORCEOFFFEEDBACK;  // no "working in background" cursor
     PROCESS_INFORMATION pi = {};
     if (!WriteWholeFile(requestPath, request) ||
-        !CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, BELOW_NORMAL_PRIORITY_CLASS, nullptr,
-                        m_folder.c_str(), &si, &pi)) {
+        !CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE,
+                        BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, nullptr, m_folder.c_str(), &si, &pi)) {
         util::Log(L"Natural voice: couldn't start the helper (%lu)", GetLastError());
         DeleteFileW(requestPath.c_str());
         for (const std::wstring& phrase : m_rendering) m_pending.erase(phrase);
@@ -752,6 +786,9 @@ void NaturalVoice::StartHelper() {
         PostMessageW(m_hwnd, m_message, 0, 0);
         return;
     }
+    if (m_helperJob && !AssignProcessToJobObject(m_helperJob, pi.hProcess))
+        util::Log(L"Natural voice: couldn't tie the helper to AudioSwitch (%lu)", GetLastError());
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     m_helper = pi.hProcess;
     m_helperStarted = GetTickCount64();

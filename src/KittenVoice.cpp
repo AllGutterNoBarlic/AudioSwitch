@@ -432,7 +432,7 @@ std::vector<float> TrimChunk(std::vector<float> w, const std::vector<int64_t>& d
     for (float& s : w) s = std::isfinite(s) ? std::clamp(s, -1.0f, 1.0f) : 0.0f;
     if (!durations.empty()) {
         int64_t total = 0;
-        for (int64_t d : durations) total += d;
+        for (int64_t d : durations) total += std::clamp<int64_t>(d, 0, 1 << 20);  // a damaged model can't overflow it
         const size_t spf = static_cast<size_t>(
             std::max(1.0, std::nearbyint(static_cast<double>(w.size()) / static_cast<double>(std::max<int64_t>(total, 1)))));  // Python round(): half to even
         // Clamped first: durations from a damaged model could overflow.
@@ -496,6 +496,8 @@ int RunHelper(const std::vector<std::wstring>& args) {
     // Nobody is watching this process: a damaged DLL or a crash must end it,
     // not show a message box that keeps it waiting.
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    // It runs in the voice folder: never look for DLLs in the current folder.
+    SetDllDirectoryW(L"");
     if (args[0] == L"--voice-render") {
         if (args.size() != 4) return static_cast<int>(HelperExit::BadArguments);
         return RenderClips(args[1], args[2], args[3]);

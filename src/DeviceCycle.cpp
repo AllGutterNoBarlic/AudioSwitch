@@ -55,7 +55,7 @@ std::wstring CleanAdapterName(std::wstring_view adapter) {
     std::wstring name = util::Trim(adapter);
     size_t digits = 0;
     while (digits < name.size() && std::iswdigit(name[digits])) ++digits;
-    if (digits > 0 && digits + 1 < name.size() && name[digits] == L'-')
+    if (digits > 0 && digits + 2 < name.size() && name[digits] == L'-' && name[digits + 1] == L' ')
         return util::Trim(std::wstring_view(name).substr(digits + 1));
     return name;
 }

@@ -50,6 +50,9 @@ public:
     void Update(const OverlayContent& content);
     void HideAfter(UINT milliseconds);
     void HideNow();
+    // After a display or taskbar change: move a visible panel to where it
+    // belongs now.
+    void Reposition();
     bool IsVisible() const { return m_phase != Phase::Hidden; }
     void OnThemeChanged();
     // Draws the animation frame for the current time. Call before work that
@@ -80,6 +83,7 @@ private:
     OverlayAction HitTest(LPARAM clientPos) const;
     void OnMouseMove(LPARAM clientPos);
     void OnMouseLeave();
+    void StartHover();
     void SetHot(OverlayAction hot);
     void DeferHide();
 

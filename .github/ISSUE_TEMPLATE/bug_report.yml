@@ -1,0 +1,71 @@
+name: Bug report
+description: Something doesn't work the way it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+      placeholder: |
+        I tapped Win + Shift + A and clicked the playback row, but it stayed on Headphones.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to make it happen again
+      placeholder: |
+        1. Tick two playback devices in Settings
+        2. ...
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: AudioSwitch version
+      description: It's at the bottom of Settings.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Press Win + R, type `winver` and press Enter.
+      placeholder: Windows 11 23H2 (build 22631)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: arch
+    attributes:
+      label: Which download
+      options:
+        - x64
+        - ARM64
+        - Built it myself
+    validations:
+      required: true
+
+  - type: textarea
+    id: devices
+    attributes:
+      label: Devices involved
+      description: The kind of devices, if it's about switching or the microphone. For example a USB headset, Bluetooth earbuds or HDMI speakers.
+    validations:
+      required: false
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Close AudioSwitch, start it with `AudioSwitch.exe --log`, make the problem happen, then paste `%TEMP%\AudioSwitch.log` here.
+        The log has your device names and your Windows user name (in file paths). Edit out anything you'd rather not share.
+      render: text
+    validations:
+      required: false
