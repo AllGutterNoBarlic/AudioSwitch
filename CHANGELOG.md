@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.0.1 (2026-12-14)
+
+The first public release, with fixes from a full review.
+
 - Clicking a row in the panel without moving the mouse first keeps the panel open while the pointer is on it, as hovering does.
 - A panel that's showing moves with display, scaling and taskbar changes.
 - With **Say name**, AudioSwitch no longer acts on hearing itself say a device name.

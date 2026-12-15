@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(AudioSwitch
-    VERSION 1.0.0
+    VERSION 1.0.1
     DESCRIPTION "Switch audio devices with a shortcut and your voice"
     LANGUAGES CXX RC)
 
