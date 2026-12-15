@@ -75,6 +75,17 @@ std::wstring Printf(const wchar_t* fmt, ...) {
     return out;
 }
 
+bool IsElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elevation = {};
+    DWORD size = 0;
+    const bool elevated =
+        GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) && elevation.TokenIsElevated;
+    CloseHandle(token);
+    return elevated;
+}
+
 std::wstring ExePath() {
     std::wstring path(MAX_PATH, L'\0');
     for (;;) {

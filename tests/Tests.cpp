@@ -605,10 +605,14 @@ void TestNaturalVoiceClips() {
             CHECK(!natural.Assemble({L"Broken"}, wav, ms));
             CHECK(!natural.IsRendering());
             // A damaged clip is thrown away and made again (the helper this
-            // starts is the test exe, which exits at once).
+            // starts is the test exe, which exits at once). As administrator,
+            // as on GitHub's build machines, no helper runs: it says why.
             write(clip(L"Headset", L".wav"), "RIFF");
             CHECK(!natural.Assemble({L"Headset"}, wav, ms) && !exists(clip(L"Headset", L".wav")));
-            CHECK(natural.IsRendering());
+            if (util::IsElevated())
+                CHECK(!natural.IsRendering() && natural.GetState() == NaturalVoice::State::Failed);
+            else
+                CHECK(natural.IsRendering());
         }
         natural.SetEnabled(false);
         CHECK(natural.GetState() == NaturalVoice::State::Off);

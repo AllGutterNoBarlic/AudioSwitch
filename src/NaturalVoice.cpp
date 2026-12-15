@@ -725,26 +725,11 @@ void NaturalVoice::Prepare(const std::vector<std::wstring>& phrases) {
     StartHelper();
 }
 
-namespace {
-
-bool IsElevated() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    TOKEN_ELEVATION elevation = {};
-    DWORD size = 0;
-    const bool elevated =
-        GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) && elevation.TokenIsElevated;
-    CloseHandle(token);
-    return elevated;
-}
-
-}  // namespace
-
 void NaturalVoice::StartHelper() {
     if (m_helper || m_queue.empty()) return;
     // The helper loads onnxruntime.dll from the voice folder, which any program
     // you run can write to. As administrator, that would hand them admin rights.
-    if (IsElevated()) {
+    if (util::IsElevated()) {
         for (const std::wstring& phrase : m_queue) m_pending.erase(phrase);
         m_queue.clear();
         Fail(L"Not while running as administrator", L"Start AudioSwitch normally to use the natural voice.");

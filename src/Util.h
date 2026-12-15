@@ -15,6 +15,8 @@ std::wstring Join(const std::vector<std::wstring>& parts, std::wstring_view sep)
 std::wstring Printf(_Printf_format_string_ const wchar_t* fmt, ...);
 
 std::wstring ExePath();
+// Running as administrator (an elevated token).
+bool IsElevated();
 std::wstring ExeDirectory();
 
 // Debug log. Always goes to OutputDebugString; also to a file once
